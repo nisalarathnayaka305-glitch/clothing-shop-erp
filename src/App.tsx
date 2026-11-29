@@ -16,7 +16,7 @@ const demoVariants: ProductVariant[] = [
   { id: 'v1', product_id: '1', size: 'M', colour: 'Black', barcode: '200000000001', quantity: 12, reorder_level: 5 },
   { id: 'v2', product_id: '1', size: 'L', colour: 'Black', barcode: '200000000002', quantity: 3, reorder_level: 5 },
 ]
-type POSVariant = ProductVariant & { product_no: string; product_name: string; sku: string; selling_price: number }
+type POSVariant = ProductVariant & { product_no: string; product_name: string; sku: string; selling_price: number; cost_price: number }
 type CartLine = { variant_id: string; product_no: string; name: string; sku: string; size: string; colour: string; unit_price: number; quantity: number; available: number }
 type Invoice = { invoice_no: string; subtotal: number; discount: number; total: number; amount_received: number; change_amount: number; payment_method: string; created_at: string; items: CartLine[] }
 
@@ -100,9 +100,10 @@ export default function App() {
   const [activeProduct, setActiveProduct] = useState<Product | null>(null)
   const [variantForm, setVariantForm] = useState({ size: 'M', colour: '', barcode: '', quantity: '0', reorder_level: '5' })
   const [variantPriceDrafts, setVariantPriceDrafts] = useState<Record<string,string>>({})
+  const [variantCostDrafts, setVariantCostDrafts] = useState<Record<string,string>>({})
   const [productPriceDraft, setProductPriceDraft] = useState('')
   const [adjustments, setAdjustments] = useState<Record<string, { change: string; reason: string }>>({})
-  const [posVariants, setPosVariants] = useState<POSVariant[]>(demoVariants.map(v => { const p = demo.find(item => item.id === v.product_id)!; return { ...v, product_no: p.product_no, product_name: p.name, sku: p.sku, selling_price: p.selling_price } }))
+  const [posVariants, setPosVariants] = useState<POSVariant[]>(demoVariants.map(v => { const p = demo.find(item => item.id === v.product_id)!; return { ...v, product_no: p.product_no, product_name: p.name, sku: p.sku, selling_price: p.selling_price, cost_price: p.cost_price } }))
   const [posQuery, setPosQuery] = useState('')
   const [barcodeInput, setBarcodeInput] = useState('')
   const [cameraScanning,setCameraScanning]=useState(false)
@@ -490,12 +491,12 @@ export default function App() {
   async function loadVariants(productId: string) {
     if (!supabase || !session) return
     const { data, error } = await supabase.from('product_variants')
-      .select('id,product_id,size,colour,barcode,stock_balances(quantity,reorder_level),product_variant_prices(selling_price)')
+      .select('id,product_id,size,colour,barcode,stock_balances(quantity,reorder_level),product_variant_prices(selling_price),product_variant_costs(cost_price)')
       .eq('product_id', productId).order('size')
     if (error) { setNotice(error.message); return }
     const mapped = (data || []).map((item: any) => {
       const stock = Array.isArray(item.stock_balances) ? item.stock_balances[0] : item.stock_balances
-      return { id: item.id, product_id: item.product_id, size: item.size, colour: item.colour, barcode: item.barcode, quantity: stock?.quantity ?? 0, reorder_level: stock?.reorder_level ?? 5, selling_price: Number((Array.isArray(item.product_variant_prices) ? item.product_variant_prices[0]?.selling_price : item.product_variant_prices?.selling_price) ?? products.find(p => p.id === productId)?.selling_price ?? 0) }
+      return { id: item.id, product_id: item.product_id, size: item.size, colour: item.colour, barcode: item.barcode, quantity: stock?.quantity ?? 0, reorder_level: stock?.reorder_level ?? 5, selling_price: Number((Array.isArray(item.product_variant_prices) ? item.product_variant_prices[0]?.selling_price : item.product_variant_prices?.selling_price) ?? products.find(p => p.id === productId)?.selling_price ?? 0), cost_price: Number((Array.isArray(item.product_variant_costs) ? item.product_variant_costs[0]?.cost_price : item.product_variant_costs?.cost_price) ?? products.find(p => p.id === productId)?.cost_price ?? 0), has_custom_cost: Boolean(Array.isArray(item.product_variant_costs) ? item.product_variant_costs[0] : item.product_variant_costs) }
     }) as ProductVariant[]
     setVariants(current => [...current.filter(v => v.product_id !== productId), ...mapped])
   }
@@ -750,7 +751,7 @@ export default function App() {
     // Load each table separately so PostgREST relationship embedding cannot
     // silently leave the POS without inventory rows.
     const { data: productRows, error: productError } = await supabase.from('products')
-      .select('id,product_no,name,sku,selling_price')
+      .select('id,product_no,name,sku,selling_price,cost_price')
       .eq('active', true)
     if (productError) { setNotice(`Could not load products: ${productError.message}`); return }
 
@@ -771,6 +772,9 @@ export default function App() {
     const { data: priceRows, error: priceError } = await supabase.from('product_variant_prices').select('variant_id,selling_price').in('variant_id', activeVariants.map((v:any)=>v.id))
     if (priceError) { setNotice('Could not load size prices: ' + priceError.message); return }
     const priceByVariantId = new Map((priceRows || []).map((price:any) => [price.variant_id, Number(price.selling_price)]))
+    const { data: costRows, error: costError } = await supabase.from('product_variant_costs').select('variant_id,cost_price').in('variant_id', activeVariants.map((v:any)=>v.id))
+    if (costError) { setNotice('Could not load size costs: ' + costError.message); return }
+    const costByVariantId = new Map((costRows || []).map((cost:any) => [cost.variant_id, Number(cost.cost_price)]))
 
     const { data: stockRows, error: stockError } = await supabase.from('stock_balances')
       .select('variant_id,quantity,reorder_level')
@@ -788,6 +792,7 @@ export default function App() {
         reorder_level: Number(stock?.reorder_level ?? 5), product_no: product?.product_no ?? '',
         product_name: product?.name ?? '', sku: product?.sku ?? '',
         selling_price: Number(priceByVariantId.get(variant.id) ?? product?.selling_price ?? 0),
+        cost_price: Number(costByVariantId.get(variant.id) ?? product?.cost_price ?? 0),
       } as POSVariant
     })
     setPosVariants(mapped)
@@ -1121,6 +1126,28 @@ export default function App() {
       setNotice('Size price updated for ' + variant.size + ' / ' + variant.colour + '.')
       await loadPOSVariants()
     }
+    setBusy(false)
+  }
+
+  async function saveVariantCost(variant: ProductVariant) {
+    if (!supabase || !session || currentEmployeeRole !== 'Admin') { setNotice('Only the Admin can change size costs.'); return }
+    const raw = variantCostDrafts[variant.id]
+    if (raw === undefined || raw.trim() === '') { setNotice('Enter a valid size cost, or use Reset to default.'); return }
+    const cost = Number(raw)
+    if (!Number.isFinite(cost) || cost < 0) { setNotice('Enter a valid non-negative size cost.'); return }
+    setBusy(true)
+    const { error } = await supabase.from('product_variant_costs').upsert({ variant_id: variant.id, cost_price: cost, updated_by: session.user.id, updated_at: new Date().toISOString() }, { onConflict: 'variant_id' })
+    if (error) setNotice('Could not save size cost: ' + error.message)
+    else { setVariants(rows => rows.map(v => v.id === variant.id ? { ...v, cost_price: cost, has_custom_cost: true } : v)); setNotice('Size cost updated for ' + variant.size + ' / ' + variant.colour + '.'); await loadPOSVariants() }
+    setBusy(false)
+  }
+
+  async function resetVariantCost(variant: ProductVariant) {
+    if (!supabase || !session || currentEmployeeRole !== 'Admin') { setNotice('Only the Admin can change size costs.'); return }
+    setBusy(true)
+    const { error } = await supabase.from('product_variant_costs').delete().eq('variant_id', variant.id)
+    if (error) setNotice('Could not reset size cost: ' + error.message)
+    else { const baseCost = Number(products.find(p => p.id === variant.product_id)?.cost_price ?? 0); setVariants(rows => rows.map(v => v.id === variant.id ? { ...v, cost_price: baseCost, has_custom_cost: false } : v)); setVariantCostDrafts(rows => ({ ...rows, [variant.id]: String(baseCost) })); setNotice('Size cost reset to the default product cost.'); await loadPOSVariants() }
     setBusy(false)
   }
 
@@ -1536,7 +1563,7 @@ export default function App() {
           <article className="purchase-form"><h3>Receive a supplier purchase</h3><form onSubmit={receivePurchase}>
             <div className="purchase-meta"><label>Supplier<select required value={purchaseSupplier} onChange={e=>setPurchaseSupplier(e.target.value)}><option value="">Select supplier…</option>{suppliers.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select></label><label>Supplier reference<input value={purchaseReference} onChange={e=>setPurchaseReference(e.target.value)} placeholder="Supplier invoice / GRN no. (optional)" /></label><label>Purchase date<input type="date" value={purchaseDate} onChange={e=>setPurchaseDate(e.target.value)} required /></label></div>
             <div className="tablewrap"><table><thead><tr><th>PRODUCT</th><th>SIZE / COLOUR</th><th>AVAILABLE</th><th>RECEIVE QTY</th><th>UNIT COST (LKR)</th></tr></thead><tbody>
-              {posVariants.map(v=><tr key={v.id}><td><b>{v.product_name}</b><small>{v.product_no} · {v.sku}</small></td><td>{v.size} / {v.colour}</td><td>{v.quantity}</td><td><input className="purchase-number" type="number" min="0" step="1" value={purchaseLines[v.id]?.quantity || ''} onChange={e=>setPurchaseLines(current=>({...current,[v.id]:{quantity:e.target.value,unit_cost:current[v.id]?.unit_cost ?? String(products.find(p=>p.id===v.product_id)?.cost_price ?? 0)}}))} /></td><td><input className="purchase-number" type="number" min="0" step="0.01" value={purchaseLines[v.id]?.unit_cost ?? ''} onChange={e=>setPurchaseLines(current=>({...current,[v.id]:{quantity:current[v.id]?.quantity || '',unit_cost:e.target.value}}))} /></td></tr>)}
+              {posVariants.map(v=><tr key={v.id}><td><b>{v.product_name}</b><small>{v.product_no} · {v.sku}</small></td><td>{v.size} / {v.colour}</td><td>{v.quantity}</td><td><input className="purchase-number" type="number" min="0" step="1" value={purchaseLines[v.id]?.quantity || ''} onChange={e=>setPurchaseLines(current=>({...current,[v.id]:{quantity:e.target.value,unit_cost:current[v.id]?.unit_cost ?? String(v.cost_price ?? products.find(p=>p.id===v.product_id)?.cost_price ?? 0)}}))} /></td><td><input className="purchase-number" type="number" min="0" step="0.01" value={purchaseLines[v.id]?.unit_cost ?? ''} onChange={e=>setPurchaseLines(current=>({...current,[v.id]:{quantity:current[v.id]?.quantity || '',unit_cost:e.target.value}}))} /></td></tr>)}
               {posVariants.length===0 && <tr><td colSpan={5}>Create products and size/colour variants before receiving stock.</td></tr>}
             </tbody></table></div><button className="primary" disabled={busy || posVariants.length===0}>{busy?'Saving…':'Confirm Purchase & Add Stock'}</button>
           </form></article>
@@ -1754,11 +1781,11 @@ export default function App() {
         <label>Low stock alert at<input required type="number" min="0" step="1" value={variantForm.reorder_level} onChange={e => setVariantForm({ ...variantForm, reorder_level: e.target.value })} /></label></div>
         <button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Add variant'}</button>
       </form>
-      <h3>Size & colour stock</h3><div className="tablewrap"><table><thead><tr><th>SIZE</th><th>COLOUR</th><th>SELLING PRICE</th><th>BARCODE</th><th>ON HAND</th><th>STATUS</th><th>ADJUST STOCK</th></tr></thead><tbody>
-        {variants.filter(v => v.product_id === activeProduct.id).map(v => <tr key={v.id}><td>{v.size}</td><td>{v.colour}</td><td>{currentEmployeeRole === 'Admin' ? <div className="adjust-form"><input aria-label="Size selling price" type="number" min="0.01" step="0.01" value={variantPriceDrafts[v.id] ?? String(v.selling_price ?? activeProduct.selling_price)} onChange={e=>setVariantPriceDrafts(rows=>({...rows,[v.id]:e.target.value}))}/><button type="button" disabled={busy} onClick={()=>void saveVariantPrice(v)}>Save price</button></div> : money(Number(v.selling_price ?? activeProduct.selling_price))}</td><td>{v.barcode || '—'}</td><td><b>{v.quantity}</b></td><td><span className={v.quantity <= v.reorder_level ? 'stock-low' : 'stock-ok'}>{v.quantity <= v.reorder_level ? 'Low stock' : 'In stock'}</span></td>
+      <h3>Size & colour stock</h3><div className="tablewrap"><table><thead><tr><th>SIZE</th><th>COLOUR</th><th>SELLING PRICE</th><th>COST PRICE</th><th>BARCODE</th><th>ON HAND</th><th>STATUS</th><th>ADJUST STOCK</th></tr></thead><tbody>
+        {variants.filter(v => v.product_id === activeProduct.id).map(v => <tr key={v.id}><td>{v.size}</td><td>{v.colour}</td><td>{currentEmployeeRole === 'Admin' ? <div className="adjust-form"><input aria-label="Size selling price" type="number" min="0.01" step="0.01" value={variantPriceDrafts[v.id] ?? String(v.selling_price ?? activeProduct.selling_price)} onChange={e=>setVariantPriceDrafts(rows=>({...rows,[v.id]:e.target.value}))}/><button type="button" disabled={busy} onClick={()=>void saveVariantPrice(v)}>Save price</button></div> : money(Number(v.selling_price ?? activeProduct.selling_price))}</td><td>{currentEmployeeRole === 'Admin' ? <div className="adjust-form"><input aria-label="Size cost price" type="number" min="0" step="0.01" value={variantCostDrafts[v.id] ?? String(v.cost_price ?? activeProduct.cost_price)} onChange={e=>setVariantCostDrafts(rows=>({...rows,[v.id]:e.target.value}))}/><button type="button" disabled={busy} onClick={()=>void saveVariantCost(v)}>Save cost</button>{(v as any).has_custom_cost && <button type="button" disabled={busy} onClick={()=>void resetVariantCost(v)}>Default</button>}</div> : money(Number(v.cost_price ?? activeProduct.cost_price))}</td><td>{v.barcode || '—'}</td><td><b>{v.quantity}</b></td><td><span className={v.quantity <= v.reorder_level ? 'stock-low' : 'stock-ok'}>{v.quantity <= v.reorder_level ? 'Low stock' : 'In stock'}</span></td>
           <td><form className="adjust-form" onSubmit={e => void adjustStock(e, v)}><input aria-label="Quantity adjustment" type="number" step="1" placeholder="+ / − qty" value={adjustments[v.id]?.change || ''} onChange={e => setAdjustments(current => ({ ...current, [v.id]: { change: e.target.value, reason: current[v.id]?.reason || 'Stock count correction' } }))} /><input aria-label="Adjustment reason" placeholder="Reason" value={adjustments[v.id]?.reason || 'Stock count correction'} onChange={e => setAdjustments(current => ({ ...current, [v.id]: { change: current[v.id]?.change || '', reason: e.target.value } }))} /><button disabled={busy}>Apply</button></form></td></tr>)}
-        {variants.filter(v => v.product_id === activeProduct.id).length === 0 && <tr><td colSpan={7}>No variants yet. Add a size and colour above.</td></tr>}
-      </tbody></table></div><p className="muted">Stock adjustments are recorded with a reason. Negative stock is not allowed.</p>
+        {variants.filter(v => v.product_id === activeProduct.id).length === 0 && <tr><td colSpan={8}>No variants yet. Add a size and colour above.</td></tr>}
+      </tbody></table></div><p className="muted">Stock adjustments are recorded with a reason. Negative stock is not allowed. A size-specific cost is optional; otherwise the default product cost is used.</p>
     </div></div>}
   </div>
 }
