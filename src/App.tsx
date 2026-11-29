@@ -99,6 +99,8 @@ export default function App() {
   const [form, setForm] = useState({ sku: '', name: '', category: 'General', selling_price: '', cost_price: '' })
   const [activeProduct, setActiveProduct] = useState<Product | null>(null)
   const [variantForm, setVariantForm] = useState({ size: 'M', colour: '', barcode: '', quantity: '0', reorder_level: '5' })
+  const [variantPriceDrafts, setVariantPriceDrafts] = useState<Record<string,string>>({})
+  const [productPriceDraft, setProductPriceDraft] = useState('')
   const [adjustments, setAdjustments] = useState<Record<string, { change: string; reason: string }>>({})
   const [posVariants, setPosVariants] = useState<POSVariant[]>(demoVariants.map(v => { const p = demo.find(item => item.id === v.product_id)!; return { ...v, product_no: p.product_no, product_name: p.name, sku: p.sku, selling_price: p.selling_price } }))
   const [posQuery, setPosQuery] = useState('')
@@ -488,12 +490,12 @@ export default function App() {
   async function loadVariants(productId: string) {
     if (!supabase || !session) return
     const { data, error } = await supabase.from('product_variants')
-      .select('id,product_id,size,colour,barcode,stock_balances(quantity,reorder_level)')
+      .select('id,product_id,size,colour,barcode,stock_balances(quantity,reorder_level),product_variant_prices(selling_price)')
       .eq('product_id', productId).order('size')
     if (error) { setNotice(error.message); return }
     const mapped = (data || []).map((item: any) => {
       const stock = Array.isArray(item.stock_balances) ? item.stock_balances[0] : item.stock_balances
-      return { id: item.id, product_id: item.product_id, size: item.size, colour: item.colour, barcode: item.barcode, quantity: stock?.quantity ?? 0, reorder_level: stock?.reorder_level ?? 5 }
+      return { id: item.id, product_id: item.product_id, size: item.size, colour: item.colour, barcode: item.barcode, quantity: stock?.quantity ?? 0, reorder_level: stock?.reorder_level ?? 5, selling_price: Number((Array.isArray(item.product_variant_prices) ? item.product_variant_prices[0]?.selling_price : item.product_variant_prices?.selling_price) ?? products.find(p => p.id === productId)?.selling_price ?? 0) }
     }) as ProductVariant[]
     setVariants(current => [...current.filter(v => v.product_id !== productId), ...mapped])
   }
@@ -766,6 +768,10 @@ export default function App() {
     if (activeVariants.length === 0) { setPosVariants([]); return }
 
     const variantIds = activeVariants.map((variant: any) => variant.id)
+    const { data: priceRows, error: priceError } = await supabase.from('product_variant_prices').select('variant_id,selling_price').in('variant_id', activeVariants.map((v:any)=>v.id))
+    if (priceError) { setNotice('Could not load size prices: ' + priceError.message); return }
+    const priceByVariantId = new Map((priceRows || []).map((price:any) => [price.variant_id, Number(price.selling_price)]))
+
     const { data: stockRows, error: stockError } = await supabase.from('stock_balances')
       .select('variant_id,quantity,reorder_level')
       .in('variant_id', variantIds)
@@ -781,7 +787,7 @@ export default function App() {
         barcode: variant.barcode, quantity: Number(stock?.quantity ?? 0),
         reorder_level: Number(stock?.reorder_level ?? 5), product_no: product?.product_no ?? '',
         product_name: product?.name ?? '', sku: product?.sku ?? '',
-        selling_price: Number(product?.selling_price ?? 0),
+        selling_price: Number(priceByVariantId.get(variant.id) ?? product?.selling_price ?? 0),
       } as POSVariant
     })
     setPosVariants(mapped)
@@ -1081,6 +1087,39 @@ export default function App() {
       setProducts(current => [{ ...row, product_no: `PRD-${String(nextNumber).padStart(5, '0')}`, id: crypto.randomUUID() }, ...current])
       setNotice('Demo mode: product is temporary and is not stored in Supabase.')
       setShow(false); setForm({ sku: '', name: '', category: 'General', selling_price: '', cost_price: '' })
+    }
+    setBusy(false)
+  }
+
+  async function saveProductBasePrice(event: FormEvent) {
+    event.preventDefault()
+    if (!supabase || !session || currentEmployeeRole !== 'Admin' || !activeProduct) { setNotice('Only the Admin can change product prices.'); return }
+    const price = Number(productPriceDraft)
+    if (!Number.isFinite(price) || price <= 0) { setNotice('Enter a valid selling price.'); return }
+    setBusy(true)
+    const { error } = await supabase.from('products').update({ selling_price: price }).eq('id', activeProduct.id)
+    if (error) setNotice(error.message)
+    else {
+      setProducts(rows => rows.map(p => p.id === activeProduct.id ? { ...p, selling_price: price } : p))
+      setActiveProduct(p => p ? { ...p, selling_price: price } : p)
+      setNotice('Default product price updated. Sizes with their own price keep their individual prices.')
+      await loadPOSVariants()
+    }
+    setBusy(false)
+  }
+
+  async function saveVariantPrice(variant: ProductVariant) {
+    if (!supabase || !session || currentEmployeeRole !== 'Admin') { setNotice('Only the Admin can change size prices.'); return }
+    const price = Number(variantPriceDrafts[variant.id])
+    if (!Number.isFinite(price) || price <= 0) { setNotice('Enter a valid size selling price.'); return }
+    setBusy(true)
+    const { error } = await supabase.from('product_variant_prices').upsert({ variant_id: variant.id, selling_price: price, updated_by: session.user.id, updated_at: new Date().toISOString() }, { onConflict: 'variant_id' })
+    if (error) setNotice(error.message)
+    else {
+      setVariants(rows => rows.map(v => v.id === variant.id ? { ...v, selling_price: price } : v))
+      setVariantPriceDrafts(rows => ({ ...rows, [variant.id]: String(price) }))
+      setNotice('Size price updated for ' + variant.size + ' / ' + variant.colour + '.')
+      await loadPOSVariants()
     }
     setBusy(false)
   }
@@ -1601,7 +1640,7 @@ export default function App() {
           <div className="heading"><div><p className="eyebrow">CATALOGUE & INVENTORY</p><h1>Products & Stock</h1><p>Manage products, size/colour variants and stock quantities.</p></div><button className="primary" onClick={() => setShow(true)}>+ Add Product</button></div>
           <article><div className="toolbar"><h3>Product catalogue ({products.length})</h3><input aria-label="Search products" placeholder="Search product no, name or SKU…" value={query} onChange={e => setQuery(e.target.value)} /><label className="inline-check"><input type="checkbox" checked={lowStockOnly} onChange={e=>setLowStockOnly(e.target.checked)} /> Low stock only</label><button onClick={exportInventoryCSV}>Export inventory CSV</button><button onClick={() => void loadProducts()}>Refresh</button></div>
             <div className="tablewrap"><table><thead><tr><th>PRODUCT NO.</th><th>PRODUCT</th><th>SKU</th><th>CATEGORY</th><th>SELLING PRICE</th><th>COST PRICE</th><th>VARIANTS</th><th>ACTION</th></tr></thead>
-              <tbody>{filtered.filter(p => !lowStockOnly || variants.some(v => v.product_id === p.id && v.quantity <= v.reorder_level)).map(p => <tr key={p.id}><td><b>{p.product_no}</b></td><td>{p.name}</td><td>{p.sku}</td><td>{p.category}</td><td>{money(p.selling_price)}</td><td>{money(p.cost_price)}</td><td>{variants.filter(v => v.product_id === p.id).length}</td><td><button className="small-action" onClick={() => setActiveProduct(p)}>Manage stock</button></td></tr>)}
+              <tbody>{filtered.filter(p => !lowStockOnly || variants.some(v => v.product_id === p.id && v.quantity <= v.reorder_level)).map(p => <tr key={p.id}><td><b>{p.product_no}</b></td><td>{p.name}</td><td>{p.sku}</td><td>{p.category}</td><td>{money(p.selling_price)}</td><td>{money(p.cost_price)}</td><td>{variants.filter(v => v.product_id === p.id).length}</td><td><button className="small-action" onClick={() => { setActiveProduct(p); setProductPriceDraft(String(p.selling_price)) }}>Manage stock</button></td></tr>)}
               {filtered.length === 0 && <tr><td colSpan={8}>No products found.</td></tr>}</tbody></table></div>
           </article>
         </> : page === 'Point of Sale' ? <>
@@ -1706,6 +1745,7 @@ export default function App() {
     </form></div>}
     {activeProduct && <div className="overlay"><div className="variant-panel">
       <div className="panel-heading"><div><p className="eyebrow">INVENTORY MANAGEMENT</p><h2>{activeProduct.name}</h2><p className="muted">{activeProduct.product_no} · SKU {activeProduct.sku}</p></div><div className="header-actions"><button onClick={() => printBarcodeLabels(activeProduct, variants.filter(v => v.product_id === activeProduct.id))} disabled={!variants.some(v => v.product_id === activeProduct.id)}>Print labels</button><button className="text-button" onClick={() => setActiveProduct(null)}>✕</button></div></div>
+      {currentEmployeeRole === 'Admin' && <form className="variant-form" onSubmit={saveProductBasePrice}><h3>Edit default product price</h3><div className="form-grid"><label>Default selling price (LKR)<input type="number" min="0.01" step="0.01" required value={productPriceDraft} onChange={e=>setProductPriceDraft(e.target.value)} /></label></div><button className="primary" disabled={busy}>{busy?'Saving…':'Save product price'}</button></form>}
       <form className="variant-form" onSubmit={saveVariant}><h3>Add size / colour</h3>
         <div className="form-grid"><label>Size<select value={variantForm.size} onChange={e => setVariantForm({ ...variantForm, size: e.target.value })}>{['Free Size','XS','S','M','L','XL','XXL','XXXL'].map(s => <option key={s}>{s}</option>)}</select></label>
         <label>Colour<input required placeholder="e.g. Black" value={variantForm.colour} onChange={e => setVariantForm({ ...variantForm, colour: e.target.value })} /></label>
@@ -1714,10 +1754,10 @@ export default function App() {
         <label>Low stock alert at<input required type="number" min="0" step="1" value={variantForm.reorder_level} onChange={e => setVariantForm({ ...variantForm, reorder_level: e.target.value })} /></label></div>
         <button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Add variant'}</button>
       </form>
-      <h3>Size & colour stock</h3><div className="tablewrap"><table><thead><tr><th>SIZE</th><th>COLOUR</th><th>BARCODE</th><th>ON HAND</th><th>STATUS</th><th>ADJUST STOCK</th></tr></thead><tbody>
-        {variants.filter(v => v.product_id === activeProduct.id).map(v => <tr key={v.id}><td>{v.size}</td><td>{v.colour}</td><td>{v.barcode || '—'}</td><td><b>{v.quantity}</b></td><td><span className={v.quantity <= v.reorder_level ? 'stock-low' : 'stock-ok'}>{v.quantity <= v.reorder_level ? 'Low stock' : 'In stock'}</span></td>
+      <h3>Size & colour stock</h3><div className="tablewrap"><table><thead><tr><th>SIZE</th><th>COLOUR</th><th>SELLING PRICE</th><th>BARCODE</th><th>ON HAND</th><th>STATUS</th><th>ADJUST STOCK</th></tr></thead><tbody>
+        {variants.filter(v => v.product_id === activeProduct.id).map(v => <tr key={v.id}><td>{v.size}</td><td>{v.colour}</td><td>{currentEmployeeRole === 'Admin' ? <div className="adjust-form"><input aria-label="Size selling price" type="number" min="0.01" step="0.01" value={variantPriceDrafts[v.id] ?? String(v.selling_price ?? activeProduct.selling_price)} onChange={e=>setVariantPriceDrafts(rows=>({...rows,[v.id]:e.target.value}))}/><button type="button" disabled={busy} onClick={()=>void saveVariantPrice(v)}>Save price</button></div> : money(Number(v.selling_price ?? activeProduct.selling_price))}</td><td>{v.barcode || '—'}</td><td><b>{v.quantity}</b></td><td><span className={v.quantity <= v.reorder_level ? 'stock-low' : 'stock-ok'}>{v.quantity <= v.reorder_level ? 'Low stock' : 'In stock'}</span></td>
           <td><form className="adjust-form" onSubmit={e => void adjustStock(e, v)}><input aria-label="Quantity adjustment" type="number" step="1" placeholder="+ / − qty" value={adjustments[v.id]?.change || ''} onChange={e => setAdjustments(current => ({ ...current, [v.id]: { change: e.target.value, reason: current[v.id]?.reason || 'Stock count correction' } }))} /><input aria-label="Adjustment reason" placeholder="Reason" value={adjustments[v.id]?.reason || 'Stock count correction'} onChange={e => setAdjustments(current => ({ ...current, [v.id]: { change: current[v.id]?.change || '', reason: e.target.value } }))} /><button disabled={busy}>Apply</button></form></td></tr>)}
-        {variants.filter(v => v.product_id === activeProduct.id).length === 0 && <tr><td colSpan={6}>No variants yet. Add a size and colour above.</td></tr>}
+        {variants.filter(v => v.product_id === activeProduct.id).length === 0 && <tr><td colSpan={7}>No variants yet. Add a size and colour above.</td></tr>}
       </tbody></table></div><p className="muted">Stock adjustments are recorded with a reason. Negative stock is not allowed.</p>
     </div></div>}
   </div>
