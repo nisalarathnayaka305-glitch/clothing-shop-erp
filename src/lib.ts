@@ -12,7 +12,7 @@ export type Product = {
 }
 export type ProductVariant = {
   id: string; product_id: string; size: string; colour: string; barcode: string | null
-  quantity: number; reorder_level: number
+  quantity: number; reorder_level: number; selling_price?: number
 }
 export const money = (value: number) => new Intl.NumberFormat('en-LK', {
   style: 'currency', currency: 'LKR', maximumFractionDigits: 0
