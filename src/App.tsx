@@ -1,6 +1,6 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
-import { Html5Qrcode } from 'html5-qrcode'
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode'
 import JsBarcode from 'jsbarcode'
 import type { Session } from '@supabase/supabase-js'
 import { supabase, supabaseConfigured, money, type Product, type ProductVariant } from './lib'
@@ -17,6 +17,7 @@ const demoVariants: ProductVariant[] = [
   { id: 'v2', product_id: '1', size: 'L', colour: 'Black', barcode: '200000000002', quantity: 3, reorder_level: 5 },
 ]
 type POSVariant = ProductVariant & { product_no: string; product_name: string; sku: string; selling_price: number; cost_price: number }
+const barcodeFormats = [Html5QrcodeSupportedFormats.CODE_128, Html5QrcodeSupportedFormats.CODE_39, Html5QrcodeSupportedFormats.EAN_13, Html5QrcodeSupportedFormats.EAN_8, Html5QrcodeSupportedFormats.UPC_A, Html5QrcodeSupportedFormats.UPC_E, Html5QrcodeSupportedFormats.ITF, Html5QrcodeSupportedFormats.QR_CODE]
 type CartLine = { variant_id: string; product_no: string; name: string; sku: string; size: string; colour: string; unit_price: number; quantity: number; available: number }
 type Invoice = { invoice_no: string; subtotal: number; discount: number; total: number; amount_received: number; change_amount: number; payment_method: string; created_at: string; items: CartLine[] }
 
@@ -57,12 +58,12 @@ function PhoneBarcodeScanner({sessionId,allowed}:{sessionId:string;allowed:boole
   useEffect(()=>{
     const client=supabase
     if(!client||!allowed){setStatus('Please sign in with an Admin, Manager or Cashier account.');return}
-    const channel=client.channel(`pos-scan-${sessionId}`).subscribe(state=>{if(state==='SUBSCRIBED'){setScanChannel(channel);setStatus('Connected. Scan a product barcode.')}})
+    const channel=client.channel(`pos-scan-${sessionId}`,{config:{broadcast:{ack:true}}}).subscribe(state=>{if(state==='SUBSCRIBED'){setScanChannel(channel);setStatus('Connected. Scan a product barcode.')}else if(state==='CHANNEL_ERROR'||state==='TIMED_OUT'||state==='CLOSED'){setScanChannel(null);setStatus('Connection to the laptop was lost. Reopen the scanner QR and try again.')}})
     return()=>{setScanChannel(null);void client.removeChannel(channel)}
   },[sessionId,allowed])
   useEffect(()=>{
     if(!scanning||!allowed||!scanChannel)return
-    const reader=new Html5Qrcode('phone-pos-camera')
+    const reader=new Html5Qrcode('phone-pos-camera',{formatsToSupport:barcodeFormats,verbose:false})
     let active=true
     void reader.start({facingMode:'environment'},{fps:12,qrbox:{width:260,height:170},aspectRatio:1.6},async(code)=>{
       if(!active)return
@@ -804,33 +805,34 @@ export default function App() {
   useEffect(() => { if (session && employees.length && ['Admin','Manager'].includes(currentEmployeeRole || '')) void loadPayrollAttendance() }, [session, employees.length, currentEmployeeRole, payrollStart, payrollEnd])
   useEffect(() => { if (activeProduct) void loadVariants(activeProduct.id) }, [activeProduct?.id, session])
 
-  function addToCart(variant: POSVariant) {
-    if (variant.quantity < 1) { setNotice('This size and colour is out of stock.'); return }
+  function addToCart(variant: POSVariant): boolean {
+    if (variant.quantity < 1) { setNotice('This size and colour is out of stock.'); return false }
+    const existing = cart.find(line => line.variant_id === variant.id)
+    if (existing && existing.quantity >= variant.quantity) { setNotice('Not enough stock available.'); return false }
     setCart(current => {
-      const existing = current.find(line => line.variant_id === variant.id)
-      if (existing) {
-        if (existing.quantity >= variant.quantity) { setNotice('Not enough stock available.'); return current }
-        return current.map(line => line.variant_id === variant.id ? { ...line, quantity: line.quantity + 1 } : line)
-      }
+      const line = current.find(item => item.variant_id === variant.id)
+      if (line) return current.map(item => item.variant_id === variant.id ? { ...item, quantity: item.quantity + 1 } : item)
       return [...current, { variant_id: variant.id, product_no: variant.product_no, name: variant.product_name, sku: variant.sku,
         size: variant.size, colour: variant.colour, unit_price: variant.selling_price, quantity: 1, available: variant.quantity }]
     })
     setNotice('')
+    return true
   }
 
-  function addBarcodeValue(rawCode:string) {
+  function addBarcodeValue(rawCode:string): boolean {
     const code = rawCode.trim().toLowerCase()
-    const matches = posVariants.filter(v => (v.barcode || '').toLowerCase() === code || v.sku.toLowerCase() === code || v.product_no.toLowerCase() === code)
-    if (matches.length === 0) { setNotice('No matching variant found. Check the barcode or product number.'); return }
-    if (matches.length > 1) { setNotice('This code matches multiple sizes/colours. Select the correct variant from the product list.'); return }
-    addToCart(matches[0])
-    setBarcodeInput('')
+    const matches = posVariants.filter(v => (v.barcode || '').trim().toLowerCase() === code || v.sku.trim().toLowerCase() === code || v.product_no.trim().toLowerCase() === code)
+    if (matches.length === 0) { setNotice('No matching variant found. Check the barcode or product number.'); return false }
+    if (matches.length > 1) { setNotice('This code matches multiple sizes/colours. Select the correct variant from the product list.'); return false }
+    const added=addToCart(matches[0])
+    if(added)setBarcodeInput('')
+    return added
   }
   function addBarcode(event: FormEvent) { event.preventDefault(); addBarcodeValue(barcodeInput) }
 
   useEffect(()=>{
     if(page!=='Point of Sale'||!cameraScanning)return
-    const scanner=new Html5Qrcode('pos-camera-reader')
+    const scanner=new Html5Qrcode('pos-camera-reader',{formatsToSupport:barcodeFormats,verbose:false})
     let active=true
     const start=async()=>{
       try {
@@ -1240,10 +1242,10 @@ export default function App() {
   useEffect(()=>{
     const client=supabase
     if(!client||!session||page!=='Point of Sale'||!scannerSession)return
-    const channel=client.channel(`pos-scan-${scannerSession}`)
+    const channel=client.channel(`pos-scan-${scannerSession}`,{config:{broadcast:{ack:true}}})
       .on('broadcast',{event:'scan'},({payload})=>{
         const code=String(payload?.code||'').trim()
-        if(code){addBarcodeValue(code);setNotice(`Phone scanner added barcode ${code} to this POS.`)}
+        if(code&&addBarcodeValue(code))setNotice(`Phone scanner added barcode ${code} to this POS.`)
       })
       .subscribe(status=>setScannerConnected(status==='SUBSCRIBED'))
     return()=>{setScannerConnected(false);void client.removeChannel(channel)}
