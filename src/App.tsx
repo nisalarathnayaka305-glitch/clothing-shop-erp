@@ -71,11 +71,16 @@ function PhoneBarcodeScanner({sessionId,allowed}:{sessionId:string;allowed:boole
       try{await reader.stop()}catch{}
       const value=String(code||'').trim()
       setLastCode(value)
-      setStatus('Sending barcode to the laptop…')
+      if(!value){setStatus('No barcode was detected. Please try again.');setScanning(false);return}
       if(!scanChannel){setStatus('Still connecting to the laptop. Please try again.');setScanning(false);return}
-      await scanChannel.send({type:'broadcast',event:'scan',payload:{code:value,scanned_at:new Date().toISOString()}})
-      setStatus('Added to the laptop POS. Scan the next item.')
-      setScanning(false)
+      try {
+        setStatus('Sending barcode to the laptop…')
+        const result=await scanChannel.send({type:'broadcast',event:'scan',payload:{code:value,scanned_at:new Date().toISOString()}})
+        if(result!=='ok')throw new Error('The laptop did not confirm the scan. Check that the POS is open and connected, then try again.')
+        setStatus('Barcode sent to the laptop. Scan the next item.')
+      } catch(error) {
+        setStatus(error instanceof Error?error.message:'Could not send the barcode. Please try again.')
+      } finally { setScanning(false) }
     },()=>{}).catch(e=>{setStatus(e instanceof Error?e.message:'Camera could not start. Allow camera access.');setScanning(false)})
     return()=>{active=false;if(reader.isScanning)void reader.stop().catch(()=>{})}
   },[scanning,sessionId,allowed,scanChannel])
