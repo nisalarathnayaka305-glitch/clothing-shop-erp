@@ -1,4 +1,4 @@
-import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode'
 import JsBarcode from 'jsbarcode'
@@ -17,6 +17,7 @@ const demoVariants: ProductVariant[] = [
   { id: 'v2', product_id: '1', size: 'L', colour: 'Black', barcode: '200000000002', quantity: 3, reorder_level: 5 },
 ]
 type POSVariant = ProductVariant & { product_no: string; product_name: string; sku: string; selling_price: number; cost_price: number }
+const paymentMethods = ['Cash', 'Card', 'Bank Transfer', 'Credit'] as const
 const barcodeFormats = [Html5QrcodeSupportedFormats.CODE_128, Html5QrcodeSupportedFormats.CODE_39, Html5QrcodeSupportedFormats.EAN_13, Html5QrcodeSupportedFormats.EAN_8, Html5QrcodeSupportedFormats.UPC_A, Html5QrcodeSupportedFormats.UPC_E, Html5QrcodeSupportedFormats.ITF, Html5QrcodeSupportedFormats.QR_CODE]
 type CartLine = { variant_id: string; product_no: string; name: string; sku: string; size: string; colour: string; unit_price: number; quantity: number; available: number }
 type Invoice = { invoice_no: string; subtotal: number; discount: number; total: number; amount_received: number; change_amount: number; payment_method: string; created_at: string; items: CartLine[] }
@@ -122,7 +123,7 @@ export default function App() {
   const [scannerConnected,setScannerConnected]=useState(false)
   const [cart, setCart] = useState<CartLine[]>([])
   const [discount, setDiscount] = useState('0')
-  const [paymentMethod, setPaymentMethod] = useState('Cash')
+  const [paymentMethod, setPaymentMethod] = useState<(typeof paymentMethods)[number]>('Cash')
   const [amountReceived, setAmountReceived] = useState('')
   const [lastInvoice, setLastInvoice] = useState<Invoice | null>(null)
   const [customers, setCustomers] = useState<any[]>([])
@@ -172,6 +173,8 @@ export default function App() {
   const [reportEnd, setReportEnd] = useState(localBusinessDate())
   const [employees, setEmployees] = useState<any[]>([])
   const [currentEmployeeRole, setCurrentEmployeeRole] = useState<string | null>(null)
+  const workspaceUserId = useRef<string | null>(null)
+  const sessionUserId = session?.user.id
   const [employeeQuery, setEmployeeQuery] = useState('')
   const [employeeEditingId, setEmployeeEditingId] = useState<string | null>(null)
   const [employeeForm, setEmployeeForm] = useState({ full_name: '', email: '', phone: '', job_title: '', department: '', employment_type: 'Full-time', hire_date: localBusinessDate(), auth_user_id: '', role: 'Staff', status: 'Active', salary_basis: 'Monthly', base_salary: '0', notes: '' })
@@ -807,6 +810,17 @@ export default function App() {
   }
 
   useEffect(() => { if (session) { void loadProducts(); void loadPOSVariants(); void loadCustomers(); void loadSales(); void loadCustomerPayments(); void loadReturns(); void loadSuppliers(); void loadPurchases(); void loadSupplierPayments(); void loadExpenses(); void loadEmployees() } else { setEmployees([]); setCurrentEmployeeRole(supabaseConfigured ? null : 'Admin'); setAttendanceRecords([]); setPayrollRuns([]); setPayrollAttendance([]) } }, [session])
+  useEffect(() => {
+    if (!sessionUserId) {
+      workspaceUserId.current = null
+      return
+    }
+    if (!currentEmployeeRole || workspaceUserId.current === sessionUserId) return
+    workspaceUserId.current = sessionUserId
+    if (currentEmployeeRole === 'Cashier' && !scannerSessionId) {
+      setPage(current => current === 'Apps' ? 'Point of Sale' : current)
+    }
+  }, [sessionUserId, currentEmployeeRole, scannerSessionId])
   useEffect(() => { if (!session) return; if (page === 'Loyalty') void loadLoyalty(); if (page === 'Cash Management') void loadCashSessions(); if (page === 'Purchase Orders') { void loadPurchaseRequests(); void loadSuppliers(); void loadPOSVariants() } }, [page, session])
   useEffect(() => { if (session && employees.length) { void loadAttendance(); if (['Admin','Manager'].includes(currentEmployeeRole || '')) void loadPayrollRuns() } }, [session, employees.length, currentEmployeeRole])
   useEffect(() => { if (session && employees.length && ['Admin','Manager'].includes(currentEmployeeRole || '')) void loadPayrollAttendance() }, [session, employees.length, currentEmployeeRole, payrollStart, payrollEnd])
@@ -865,19 +879,19 @@ export default function App() {
 
   const cartSubtotal = cart.reduce((sum, line) => sum + line.unit_price * line.quantity, 0)
   const discountValue = Math.max(0, Number(discount) || 0)
-  const cartTotal = Math.max(0, cartSubtotal - discountValue)
+  const cartTotal = Math.max(0, Math.round((cartSubtotal - discountValue) * 100) / 100)
+  const paymentUsesSaleTotal = paymentMethod === 'Card' || paymentMethod === 'Bank Transfer'
 
   async function completeSale(event: FormEvent) {
     event.preventDefault()
     if (!cart.length) { setNotice('Add at least one item to the cart.'); return }
     if (discountValue > cartSubtotal) { setNotice('Discount cannot exceed the subtotal.'); return }
-    const received = Number(amountReceived || 0)
+    const received = paymentUsesSaleTotal ? cartTotal : Number(amountReceived || 0)
     if (paymentMethod === 'Credit') {
       if (!selectedCustomer) { setNotice('Select a registered customer for a credit sale.'); return }
       if (!Number.isFinite(received) || received < 0 || received >= cartTotal) { setNotice('Enter an initial payment from zero up to less than the invoice total.'); return }
     } else {
       if (!Number.isFinite(received) || received < cartTotal) { setNotice('Amount received must be equal to or greater than the total.'); return }
-      if (paymentMethod !== 'Cash' && received !== cartTotal) { setNotice('For card or bank transfer, enter the exact sale total.'); return }
     }
     setBusy(true)
     const invoiceItems = cart.map(line => ({ ...line }))
@@ -1756,7 +1770,43 @@ export default function App() {
               <div className="cart-lines">{cart.map(line => <div className="cart-line" key={line.variant_id}><div><b>{line.name}</b><small>{line.product_no} · {line.size} / {line.colour}</small><small>{money(line.unit_price)} each</small></div><div className="qty-control"><button type="button" onClick={() => updateCartQuantity(line.variant_id,line.quantity-1)}>−</button><span>{line.quantity}</span><button type="button" onClick={() => updateCartQuantity(line.variant_id,line.quantity+1)}>+</button></div><b>{money(line.unit_price*line.quantity)}</b></div>)}
                 {cart.length === 0 && <p className="muted">Your cart is empty. Add products to begin.</p>}</div>
               <div className="bill-summary"><div><span>Subtotal</span><b>{money(cartSubtotal)}</b></div><label>Discount (LKR)<input type="number" min="0" step="0.01" value={discount} onChange={e => setDiscount(e.target.value)} /></label><div className="grand-total"><span>Total</span><strong>{money(cartTotal)}</strong></div></div>
-              <form onSubmit={completeSale} className="checkout-form"><label>Customer<select value={selectedCustomer} onChange={e => setSelectedCustomer(e.target.value)}><option value="">Walk-in customer</option>{customers.map(c => <option key={c.id} value={c.id}>{c.full_name}{c.phone ? ` · ${c.phone}` : ''}</option>)}</select></label><label>Payment method<select value={paymentMethod} onChange={e => setPaymentMethod(e.target.value)}><option>Cash</option><option>Card</option><option>Bank Transfer</option><option>Credit</option></select></label>{paymentMethod==='Credit' && <label>Initial payment method<select value={creditPaymentMethod} onChange={e=>setCreditPaymentMethod(e.target.value)}><option>Cash</option><option>Card</option><option>Bank Transfer</option><option>Cheque</option></select></label>}<label>Amount received (LKR)<input required type="number" min={paymentMethod==='Credit'?0:cartTotal} max={paymentMethod==='Credit'?Math.max(0,cartTotal-0.01):undefined} step="0.01" value={amountReceived} onChange={e => setAmountReceived(e.target.value)} placeholder={paymentMethod==='Credit'?'0':String(cartTotal)} /></label>{paymentMethod==='Credit' ? <p className="change-due">Outstanding: <b>{money(Math.max(0,cartTotal-(Number(amountReceived)||0)))}</b></p> : <p className="change-due">Change: <b>{money(Math.max(0,(Number(amountReceived)||0)-cartTotal))}</b></p>}<button className="primary full" disabled={busy || cart.length===0}>{busy ? 'Processing…' : 'Complete Sale'}</button></form>
+              <form onSubmit={completeSale} className="checkout-form">
+                <label>Customer<select value={selectedCustomer} onChange={e => setSelectedCustomer(e.target.value)}><option value="">Walk-in customer</option>{customers.map(c => <option key={c.id} value={c.id}>{c.full_name}{c.phone ? ` · ${c.phone}` : ''}</option>)}</select></label>
+                <fieldset className="checkout-payment-methods">
+                  <legend>Payment method</legend>
+                  <div>
+                    {paymentMethods.map(method => (
+                      <button
+                        key={method}
+                        type="button"
+                        aria-pressed={paymentMethod === method}
+                        disabled={busy}
+                        onClick={() => {
+                          if (method === paymentMethod) return
+                          setPaymentMethod(method)
+                          setAmountReceived('')
+                        }}
+                      >{method}</button>
+                    ))}
+                  </div>
+                </fieldset>
+                {paymentMethod==='Credit' && <label>Initial payment method<select value={creditPaymentMethod} onChange={e=>setCreditPaymentMethod(e.target.value)}><option>Cash</option><option>Card</option><option>Bank Transfer</option><option>Cheque</option></select></label>}
+                {paymentUsesSaleTotal ? (
+                  <p className="change-due">Payment amount <b>{money(cartTotal)}</b></p>
+                ) : (
+                  <>
+                    <label>
+                      {paymentMethod === 'Credit' ? 'Initial payment (LKR)' : 'Amount received (LKR)'}
+                      <input required type="number" min={paymentMethod === 'Credit' ? 0 : cartTotal} max={paymentMethod === 'Credit' ? Math.max(0, cartTotal - 0.01).toFixed(2) : undefined} step="0.01" value={amountReceived} onChange={e => setAmountReceived(e.target.value)} placeholder={paymentMethod === 'Credit' ? '0' : cartTotal.toFixed(2)} />
+                    </label>
+                    {paymentMethod === 'Cash' && <button type="button" className="small-action exact-cash" disabled={busy || !cart.length} onClick={() => setAmountReceived(cartTotal.toFixed(2))}>Exact Cash</button>}
+                    {paymentMethod === 'Credit'
+                      ? <p className="change-due">Outstanding <b>{money(Math.max(0, cartTotal - (Number(amountReceived) || 0)))}</b></p>
+                      : <p className="change-due">Change <b>{money(Math.max(0, (Number(amountReceived) || 0) - cartTotal))}</b></p>}
+                  </>
+                )}
+                <button className="primary full" disabled={busy || cart.length === 0}>{busy ? 'Processing…' : 'Complete Sale'}</button>
+              </form>
             </article>
           </div>
           {lastInvoice && <div className="invoice-preview"><div className="invoice-company"><div className="invoice-company-logo">{companySettings.logo_data_url ? <img src={companySettings.logo_data_url} alt="Company logo"/> : <Store size={20}/>}</div><div><h2>{companySettings.company_name}</h2>{companySettings.tagline&&<p>{companySettings.tagline}</p>}{companySettings.address&&<p>{companySettings.address}</p>}{[companySettings.phone,companySettings.email,companySettings.website].filter(Boolean).join(' · ')&&<p>{[companySettings.phone,companySettings.email,companySettings.website].filter(Boolean).join(' · ')}</p>}</div></div><div className="heading"><div><p className="eyebrow">SALE COMPLETED</p><h2>Invoice {lastInvoice.invoice_no}</h2></div><div className="invoice-print-actions"><button className="primary" onClick={() => window.print()}><Printer size={15}/> Print invoice</button><button onClick={()=>void printBluetoothInvoice()} disabled={!printerCharacteristic}><Bluetooth size={15}/> Print via Bluetooth</button></div></div><p>{new Date(lastInvoice.created_at).toLocaleString()}</p><div className="tablewrap"><table><thead><tr><th>ITEM</th><th>SIZE / COLOUR</th><th>QTY</th><th>PRICE</th><th>AMOUNT</th></tr></thead><tbody>{lastInvoice.items.map((line,i)=><tr key={i}><td>{line.name}<small>{line.product_no}</small></td><td>{line.size} / {line.colour}</td><td>{line.quantity}</td><td>{money(line.unit_price)}</td><td>{money(line.unit_price*line.quantity)}</td></tr>)}</tbody></table></div><p>Subtotal: {money(lastInvoice.subtotal)} · Discount: {money(lastInvoice.discount)} · <b>Total: {money(lastInvoice.total)}</b></p><p>{lastInvoice.payment_method==='Credit' ? <>Credit sale · Initial payment {money(lastInvoice.amount_received)} · <b>Outstanding {money(lastInvoice.total-lastInvoice.amount_received)}</b></> : <>Paid by {lastInvoice.payment_method} · Received {money(lastInvoice.amount_received)} · Change {money(lastInvoice.change_amount)}</>}</p>{companySettings.invoice_note&&<p className="invoice-footer-note">{companySettings.invoice_note}</p>}<p className="invoice-footer-note">{companySettings.receipt_footer}</p></div>}

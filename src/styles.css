@@ -536,3 +536,40 @@ html[data-theme="dark"] .attendance-qr-print p{color:#a9bbd0}
 .pos-item > b { font-size: 13px; margin-bottom: 4px; }
 .pos-item-bottom { gap: 4px; margin-top: auto; }
 .pos-item-bottom button { min-height: 32px; padding: 3px 8px; white-space: nowrap; }
+
+.checkout-payment-methods {
+  border: 0;
+  margin: 12px 0;
+  min-width: 0;
+  padding: 0;
+}
+.checkout-payment-methods legend {
+  font-size: 12px;
+  margin-bottom: 6px;
+  padding: 0;
+}
+.checkout-payment-methods > div {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.checkout-payment-methods button {
+  background: #fff;
+  border: 1px solid #dce4ee;
+  border-radius: 6px;
+  color: #1b2c4b;
+  cursor: pointer;
+  min-height: 40px;
+  padding: 6px;
+}
+.checkout-payment-methods button[aria-pressed="true"] {
+  background: #eef3ff;
+  border-color: #2858a4;
+  color: #204981;
+  font-weight: 700;
+}
+.checkout-form .exact-cash {
+  display: block;
+  margin-left: auto;
+  min-height: 36px;
+}
