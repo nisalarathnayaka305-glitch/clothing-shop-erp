@@ -1507,6 +1507,7 @@ export default function App() {
 
   const [lowStockOnly, setLowStockOnly] = useState(false)
   const [showArchivedProducts, setShowArchivedProducts] = useState(false)
+  const [barcodeProductIds, setBarcodeProductIds] = useState<Set<string>>(() => new Set())
 
   function exportInventoryCSV() {
     const rows = [['Product No','Product','SKU','Category','Size','Colour','Barcode','On Hand','Reorder Level','Selling Price','Cost Price']]
@@ -1519,7 +1520,8 @@ export default function App() {
     const url=URL.createObjectURL(new Blob(['\\uFEFF'+csv],{type:'text/csv;charset=utf-8;'})); const a=document.createElement('a'); a.href=url; a.download='clothing-erp-inventory.csv'; a.click(); URL.revokeObjectURL(url)
   }
 
-  async function printBarcodeLabels(product: Product, productVariants: ProductVariant[]) {
+  async function printBarcodeLabels(selectedProducts: Product[]) {
+    if (busy || !selectedProducts.length) return
     const win = window.open('', '_blank', 'width=900,height=650')
     if (!win) { setNotice('Allow pop-ups to print barcode labels.'); return }
 
@@ -1543,8 +1545,37 @@ export default function App() {
       rowHeight = 0
     }
 
+    setBusy(true)
+    win.document.body.textContent = 'Preparing barcode labels…'
     try {
-      for (const variant of productVariants) {
+      const productsById = new Map(selectedProducts.map(product => [product.id, product]))
+      let labelVariants: Pick<ProductVariant, 'id' | 'product_id' | 'size' | 'colour' | 'barcode'>[]
+      if (supabase && session) {
+        labelVariants = []
+        const ids = [...productsById.keys()]
+        const pageSize = 500
+        for (let start = 0; start < ids.length; start += 50) {
+          const batchIds = ids.slice(start, start + 50)
+          for (let offset = 0; ; offset += pageSize) {
+            const { data, error } = await supabase.from('product_variants')
+              .select('id,product_id,size,colour,barcode').in('product_id', batchIds)
+              .order('id').range(offset, offset + pageSize - 1)
+            if (error) throw new Error(`Could not load barcode variants: ${error.message}`)
+            labelVariants.push(...data)
+            if (data.length < pageSize) break
+          }
+        }
+      } else {
+        labelVariants = variants.filter(variant => productsById.has(variant.product_id))
+      }
+      if (!labelVariants.length) throw new Error('Add a size or colour variant to the selected products before printing barcodes.')
+
+      const productOrder = new Map(selectedProducts.map((product, index) => [product.id, index]))
+      labelVariants.sort((a, b) => (productOrder.get(a.product_id) ?? 0) - (productOrder.get(b.product_id) ?? 0)
+        || a.size.localeCompare(b.size, undefined, { numeric: true }) || a.colour.localeCompare(b.colour))
+      for (const variant of labelVariants) {
+        const product = productsById.get(variant.product_id)!
+
         let code = variant.barcode
         if (!code) {
           const [left, right] = crypto.getRandomValues(new Uint32Array(2))
@@ -1592,6 +1623,8 @@ export default function App() {
       finishRow()
 
       const labels = pages.map(rows => `<section class="sheet">${rows.join('')}</section>`).join('')
+      if (win.closed) return
+      win.document.open()
       win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Product Barcode Labels</title><style>
         @page { size: A4 portrait; margin: 6mm; }
         * { box-sizing: border-box; }
@@ -1607,9 +1640,13 @@ export default function App() {
         @media screen { body { margin: 6mm; } .sheet + .sheet { margin-top: 6mm; } }
       </style></head><body>${labels}<script>window.onload = () => window.print()</script></body></html>`)
       win.document.close()
+      const skipped = selectedProducts.length - new Set(labelVariants.map(variant => variant.product_id)).size
+      if (skipped) setNotice(`${skipped} selected product(s) skipped because they have no size or colour variants.`)
     } catch (error) {
       win.close()
       setNotice(error instanceof Error ? error.message : 'Could not prepare barcode labels.')
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -1672,6 +1709,21 @@ export default function App() {
 
   const catalogueProducts = products.filter(product => product.active !== (canManageCatalogue && showArchivedProducts))
   const filtered = catalogueProducts.filter(p => `${p.product_no} ${p.name} ${p.sku} ${p.category || ''}`.toLowerCase().includes(query.toLowerCase()))
+  const visibleCatalogueProducts = filtered.filter(product => !lowStockOnly || variants.some(variant => variant.product_id === product.id && variant.quantity <= variant.reorder_level))
+  const canSelectBarcodeProducts = canManageCatalogue && !showArchivedProducts
+  const selectedBarcodeProducts = products.filter(product => product.active && barcodeProductIds.has(product.id))
+  const allVisibleBarcodeProductsSelected = visibleCatalogueProducts.length > 0 && visibleCatalogueProducts.every(product => barcodeProductIds.has(product.id))
+
+  function selectBarcodeProducts(ids: string[], selected: boolean) {
+    setBarcodeProductIds(current => {
+      const next = new Set(current)
+      for (const id of ids) {
+        if (selected) next.add(id)
+        else next.delete(id)
+      }
+      return next
+    })
+  }
   const todayKey = localBusinessDate()
   const monthKey = todayKey.slice(0,7)
   const dateInRange = (value: string, start: string, end: string) => {
@@ -2046,15 +2098,19 @@ export default function App() {
             <button className="primary" onClick={() => openProductForm()}>+ Add Product</button>
           </div>}</div>
           <article><div className="toolbar"><h3>{canManageCatalogue && showArchivedProducts ? 'Archived products' : 'Product catalogue'} ({catalogueProducts.length})</h3><input aria-label="Search products" placeholder="Search product no, name or SKU…" value={query} onChange={e => setQuery(e.target.value)} /><label className="inline-check"><input type="checkbox" checked={lowStockOnly} onChange={e=>setLowStockOnly(e.target.checked)} /> Low stock only</label>{canManageCatalogue && <button type="button" onClick={() => { setShowArchivedProducts(value => !value); setLowStockOnly(false) }}>{showArchivedProducts ? 'Active products' : 'Archived products'}</button>}<button onClick={exportInventoryCSV}>Export inventory CSV</button><button onClick={() => void loadProducts()}>Refresh</button></div>
-            <div className="tablewrap"><table><thead><tr><th>PRODUCT NO.</th><th>PRODUCT</th><th>SKU</th><th>CATEGORY</th><th>SELLING PRICE</th><th>COST PRICE</th><th>VARIANTS</th><th>ACTION</th></tr></thead>
-              <tbody>{filtered.filter(p => !lowStockOnly || variants.some(v => v.product_id === p.id && v.quantity <= v.reorder_level)).map(p => <tr key={p.id}><td><b>{p.product_no}</b></td><td>{p.name}</td><td>{p.sku}</td><td>{p.category}</td><td>{money(p.selling_price)}</td><td>{money(p.cost_price)}</td><td>{variants.filter(v => v.product_id === p.id).length}</td><td><div className="catalogue-actions">
+            {canSelectBarcodeProducts && selectedBarcodeProducts.length > 0 && <div className="catalogue-actions">
+              <button type="button" className="primary" disabled={busy} onClick={() => void printBarcodeLabels(selectedBarcodeProducts)}>Print barcodes ({selectedBarcodeProducts.length})</button>
+              <button type="button" onClick={() => setBarcodeProductIds(new Set())}>Clear selection</button>
+            </div>}
+            <div className="tablewrap"><table><thead><tr>{canSelectBarcodeProducts && <th scope="col"><input type="checkbox" aria-label="Select all visible products for barcode printing" checked={allVisibleBarcodeProductsSelected} disabled={!visibleCatalogueProducts.length} onChange={event => selectBarcodeProducts(visibleCatalogueProducts.map(product => product.id), event.target.checked)} /></th>}<th>PRODUCT NO.</th><th>PRODUCT</th><th>SKU</th><th>CATEGORY</th><th>SELLING PRICE</th><th>COST PRICE</th><th>VARIANTS</th><th>ACTION</th></tr></thead>
+              <tbody>{visibleCatalogueProducts.map(p => <tr key={p.id}>{canSelectBarcodeProducts && <td><input type="checkbox" aria-label={`Select ${p.name} (${p.sku}) for barcode printing`} checked={barcodeProductIds.has(p.id)} onChange={event => selectBarcodeProducts([p.id], event.target.checked)} /></td>}<td><b>{p.product_no}</b></td><td>{p.name}</td><td>{p.sku}</td><td>{p.category}</td><td>{money(p.selling_price)}</td><td>{money(p.cost_price)}</td><td>{variants.filter(v => v.product_id === p.id).length}</td><td><div className="catalogue-actions">
                 {p.active ? <>
                   {canManageCatalogue && <button className="small-action catalogue-compact-action" aria-label={`Edit ${p.name}`} onClick={() => openProductForm(p)}>Edit</button>}
                   <button className="small-action" onClick={() => { setActiveProduct(p); setProductPriceDraft(String(p.selling_price)) }}>Manage stock</button>
                   {canManageCatalogue && <button className="small-action catalogue-compact-action" aria-label={`Delete ${p.name}`} disabled={busy} onClick={() => void setProductActive(p, false)}>Delete</button>}
                 </> : <button className="small-action" disabled={busy} onClick={() => void setProductActive(p, true)}>Restore</button>}
               </div></td></tr>)}
-              {filtered.length === 0 && <tr><td colSpan={8}>No products found.</td></tr>}</tbody></table></div>
+              {visibleCatalogueProducts.length === 0 && <tr><td colSpan={canSelectBarcodeProducts ? 9 : 8}>No products found.</td></tr>}</tbody></table></div>
           </article>
         </> : page === 'Point of Sale' ? <>
           <div className="heading"><div><p className="eyebrow">CHECKOUT</p><h1>Point of Sale</h1><p>Scan a barcode or select a size and colour variant.</p></div><div className="pos-device-actions"><span className={supabaseConfigured ? 'ok' : 'demo'}>{supabaseConfigured ? 'Live inventory' : 'Demo inventory'}</span><button onClick={()=>setScannerSession(current=>current?'':crypto.randomUUID())}>{scannerSession?'Close phone pairing':'Pair phone scanner'}</button>{bluetoothPrinter?<button onClick={()=>{bluetoothPrinter.gatt?.disconnect();setBluetoothPrinter(null);setPrinterCharacteristic(null);setPrinterStatus('Printer disconnected')}}><Bluetooth size={15}/> Disconnect printer</button>:<button onClick={()=>void connectBluetoothPrinter()}><Bluetooth size={15}/> Connect Bluetooth printer</button>}<small>{printerStatus} · {scannerSession?(scannerConnected?'Phone scanner connected':'Waiting for phone scan'):''}</small></div></div>
@@ -2224,7 +2280,7 @@ export default function App() {
       </div>
     </form></div>}
     {activeProduct && <div className="overlay"><div className="variant-panel">
-      <div className="panel-heading"><div><p className="eyebrow">INVENTORY MANAGEMENT</p><h2>{activeProduct.name}</h2><p className="muted">{activeProduct.product_no} · SKU {activeProduct.sku}</p></div><div className="header-actions"><button onClick={() => printBarcodeLabels(activeProduct, variants.filter(v => v.product_id === activeProduct.id))} disabled={!variants.some(v => v.product_id === activeProduct.id)}>Print labels</button><button className="text-button" onClick={() => setActiveProduct(null)}>✕</button></div></div>
+      <div className="panel-heading"><div><p className="eyebrow">INVENTORY MANAGEMENT</p><h2>{activeProduct.name}</h2><p className="muted">{activeProduct.product_no} · SKU {activeProduct.sku}</p></div><div className="header-actions"><button onClick={() => void printBarcodeLabels([activeProduct])} disabled={busy || !variants.some(v => v.product_id === activeProduct.id)}>Print labels</button><button className="text-button" onClick={() => setActiveProduct(null)}>✕</button></div></div>
       {currentEmployeeRole === 'Admin' && <form className="variant-form" onSubmit={saveProductBasePrice}><h3>Edit default product price</h3><div className="form-grid"><label>Default selling price (LKR)<input type="number" min="0.01" step="0.01" required value={productPriceDraft} onChange={e=>setProductPriceDraft(e.target.value)} /></label></div><button className="primary" disabled={busy}>{busy?'Saving…':'Save product price'}</button></form>}
       <form className="variant-form" onSubmit={saveVariant}><h3>Add size / colour</h3>
         <div className="form-grid"><label>Size<select value={variantForm.size} onChange={e => setVariantForm({ ...variantForm, size: e.target.value })}>{['Free Size','XS','S','M','L','XL','XXL','XXXL'].map(s => <option key={s}>{s}</option>)}</select></label>
