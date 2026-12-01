@@ -1,0 +1,35 @@
+{
+  "framework": "vite",
+  "buildCommand": "npm run build:all",
+  "outputDirectory": "dist",
+  "rewrites": [
+    {
+      "source": "/clothing-shop-erp",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/clothing-shop-erp/",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/clothing-shop-erp/accounting",
+      "destination": "/accounting/index.html"
+    },
+    {
+      "source": "/clothing-shop-erp/accounting/",
+      "destination": "/accounting/index.html"
+    },
+    {
+      "source": "/clothing-shop-erp/leave",
+      "destination": "/leave/index.html"
+    },
+    {
+      "source": "/clothing-shop-erp/leave/",
+      "destination": "/leave/index.html"
+    },
+    {
+      "source": "/clothing-shop-erp/:path*",
+      "destination": "/:path*"
+    }
+  ]
+}
