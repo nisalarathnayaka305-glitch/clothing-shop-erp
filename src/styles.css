@@ -502,3 +502,37 @@ html[data-theme="dark"] .attendance-qr-panel{background:#1b2738;border-color:#34
 html[data-theme="dark"] .attendance-qr-panel h3{color:#e5edf7}
 html[data-theme="dark"] .attendance-qr-print p{color:#a9bbd0}
 @media print{body *{visibility:hidden!important}.attendance-qr-print,.attendance-qr-print *{visibility:visible!important}.attendance-qr-print{position:absolute;left:0;top:0;width:100%;border:0}}
+
+.catalogue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.overlay > .product-form {
+  width: min(480px, 100%);
+  max-height: calc(100dvh - 30px);
+  overflow: auto;
+}
+.product-form h2 { margin: 0 0 14px; }
+.overlay .product-form label { margin: 0 0 12px; min-width: 0; }
+.product-form-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.pos-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 152px), 1fr));
+  gap: 8px;
+}
+.pos-item {
+  display: flex;
+  flex-direction: column;
+  padding: 9px;
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+}
+.pos-item h3 { font-size: 13px; line-height: 1.25; margin: 4px 0 2px; }
+.pos-item p { margin: 0 0 4px; }
+.pos-item > b { font-size: 13px; margin-bottom: 4px; }
+.pos-item-bottom { gap: 4px; margin-top: auto; }
+.pos-item-bottom button { min-height: 32px; padding: 3px 8px; white-space: nowrap; }
