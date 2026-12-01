@@ -7,6 +7,13 @@ import { supabase, supabaseConfigured, money, type Product, type ProductVariant 
 import { Activity, Banknote, BarChart3, Bluetooth, BookOpen, CalendarCheck, Camera, CircleHelp, ClipboardList, CreditCard, Gift, Grid3X3, LayoutDashboard, Package, PanelLeftClose, PanelLeftOpen, Printer, Receipt, RefreshCw, Repeat, Settings, ShoppingBag, ShoppingCart, Store, Truck, UserCog, Users, Wallet } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 
+function generateProductCodeSuffix() {
+  // Forty random bits fit in eight base-32 characters.
+  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+  const bytes = crypto.getRandomValues(new Uint8Array(8))
+  return Array.from(bytes, byte => alphabet[byte & 31]).join('')
+}
+
 const productImportHeaders = ['Product Name', 'Selling Price', 'Cost Price', 'Category', 'Product No', 'SKU']
 const variantImportHeaders = ['SKU', 'Size', 'Colour', 'Variant Cost Price']
 type VariantImportRow = { size: string; colour: string; cost_price: number | null }
@@ -1226,7 +1233,7 @@ export default function App() {
           errors.push(`Row ${index}: Enter a product name and positive selling price. Cost can be blank or zero. Use up to two decimal places.`)
           return
         }
-        const suffix = crypto.randomUUID().replace(/-/g, '').slice(-16).toUpperCase()
+        const suffix = generateProductCodeSuffix()
         const product_no = productNo || `PRD-${suffix}`
         const productSku = sku || `SKU-${suffix}`
         if (productNumbers.has(product_no) || skus.has(productSku)) {
@@ -1320,7 +1327,7 @@ export default function App() {
   function openProductForm(product?: Product) {
     setEditingProductId(product?.id ?? null)
     setProductFormError('')
-    const suffix = crypto.randomUUID().replace(/-/g, '').slice(-16).toUpperCase()
+    const suffix = generateProductCodeSuffix()
     setForm({
       product_no: product?.product_no ?? `PRD-${suffix}`,
       sku: product?.sku ?? `SKU-${suffix}`,
