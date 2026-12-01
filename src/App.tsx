@@ -7,6 +7,9 @@ import { supabase, supabaseConfigured, money, type Product, type ProductVariant 
 import { Activity, Banknote, BarChart3, Bluetooth, BookOpen, CalendarCheck, Camera, CircleHelp, ClipboardList, CreditCard, Gift, Grid3X3, LayoutDashboard, Package, PanelLeftClose, PanelLeftOpen, Printer, Receipt, RefreshCw, Repeat, Settings, ShoppingBag, ShoppingCart, Store, Truck, UserCog, Users, Wallet } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 
+const productImportHeaders = ['Product Name', 'Selling Price', 'Cost Price', 'Category', 'Product No', 'SKU']
+type ProductImportRow = Omit<Product, 'id'>
+
 const demo: Product[] = [
   { id: '1', product_no: 'PRD-00001', sku: 'TSH-001', name: 'Classic Cotton T-Shirt', category: 'T-Shirts', selling_price: 2500, cost_price: 1450, active: true },
   { id: '2', product_no: 'PRD-00002', sku: 'JNS-014', name: 'Slim Fit Denim Jeans', category: 'Jeans', selling_price: 6500, cost_price: 3900, active: true },
@@ -106,6 +109,10 @@ export default function App() {
   const [form, setForm] = useState({ product_no: '', sku: '', name: '', category: '', selling_price: '', cost_price: '' })
   const [editingProductId, setEditingProductId] = useState<string | null>(null)
   const [productFormError, setProductFormError] = useState('')
+  const [showProductImport, setShowProductImport] = useState(false)
+  const [importRows, setImportRows] = useState<ProductImportRow[]>([])
+  const [importErrors, setImportErrors] = useState<string[]>([])
+  const [importBusy, setImportBusy] = useState(false)
   const [activeProduct, setActiveProduct] = useState<Product | null>(null)
   const [variantForm, setVariantForm] = useState({ size: 'M', colour: '', barcode: '', quantity: '0', reorder_level: '5' })
   const [variantPriceDrafts, setVariantPriceDrafts] = useState<Record<string,string>>({})
@@ -1145,6 +1152,118 @@ export default function App() {
     }
   }
 
+  async function downloadProductTemplate() {
+    setImportBusy(true)
+    try {
+      const { Workbook } = await import('exceljs')
+      const workbook = new Workbook()
+      const sheet = workbook.addWorksheet('Products')
+      sheet.addRow(productImportHeaders).font = { bold: true }
+      sheet.addRow(['Classic Cotton T-Shirt', 2500, 1450, 'T-Shirts'])
+      sheet.addRow(['Slim Fit Jeans', 6500, 3900, 'Jeans'])
+      sheet.columns.forEach(column => { column.width = 24 })
+      sheet.getColumn(5).numFmt = '@'
+      sheet.getColumn(6).numFmt = '@'
+      const data = await workbook.xlsx.writeBuffer()
+      const url = URL.createObjectURL(new Blob([new Uint8Array(data)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'Product_Import_Template.xlsx'
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch {
+      setImportErrors(['Could not download the Excel template. Please try again.'])
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  async function readProductImport(file: File) {
+    setImportRows([])
+    setImportErrors([])
+    if (!file.name.toLowerCase().endsWith('.xlsx') || file.size > 2 * 1024 * 1024) {
+      setImportErrors(['Choose an .xlsx file up to 2 MB.'])
+      return
+    }
+
+    setImportBusy(true)
+    try {
+      const { Workbook } = await import('exceljs')
+      const workbook = new Workbook()
+      await workbook.xlsx.load(await file.arrayBuffer())
+      const sheet = workbook.worksheets[0]
+      if (!sheet || productImportHeaders.some((header, index) => sheet.getRow(1).getCell(index + 1).text.trim() !== header)) {
+        setImportErrors(['Use the template column headings in the same order on the first worksheet.'])
+        return
+      }
+      if (sheet.rowCount > 501) {
+        setImportErrors(['The worksheet can contain up to 500 product rows.'])
+        return
+      }
+
+      const errors: string[] = []
+      const rows: ProductImportRow[] = []
+      const productNumbers = new Set(products.map(product => product.product_no))
+      const skus = new Set(products.map(product => product.sku))
+
+      sheet.eachRow((row, index) => {
+        if (index === 1) return
+        const values = productImportHeaders.map((_, column) => row.getCell(column + 1).text.trim())
+        if (values.every(value => !value)) return
+        const [name, sellingPriceText, costPriceText, category, productNo, sku] = values
+        const sellingPrice = Number(sellingPriceText)
+        const costPrice = Number(costPriceText)
+        const validPrice = (value: string) => /^\d+(\.\d{1,2})?$/.test(value) && Number(value) < 10_000_000_000
+        if (!name || !validPrice(sellingPriceText) || sellingPrice <= 0 || (costPriceText && !validPrice(costPriceText))) {
+          errors.push(`Row ${index}: Enter a product name and positive selling price. Cost can be blank or zero. Use up to two decimal places.`)
+          return
+        }
+        const suffix = crypto.randomUUID().replace(/-/g, '').slice(-16).toUpperCase()
+        const product_no = productNo || `PRD-${suffix}`
+        const productSku = sku || `SKU-${suffix}`
+        if (productNumbers.has(product_no) || skus.has(productSku)) {
+          errors.push(`Row ${index}: Product No. or SKU is already in use.`)
+          return
+        }
+        productNumbers.add(product_no)
+        skus.add(productSku)
+        rows.push({ name, product_no, sku: productSku, category: category || 'General', selling_price: sellingPrice, cost_price: costPrice, active: true })
+      })
+
+      if (!rows.length && !errors.length) errors.push('The worksheet contains no products.')
+      setImportErrors(errors)
+      if (!errors.length) setImportRows(rows)
+    } catch {
+      setImportErrors(['Could not read this Excel file. Save it as .xlsx and try again.'])
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  async function saveProductImport(event: FormEvent) {
+    event.preventDefault()
+    if (busy || importBusy || importErrors.length || !importRows.length || !canManageCatalogue || (supabaseConfigured && !session)) return
+    setImportBusy(true)
+    try {
+      if (supabase && session) {
+        const { error } = await supabase.from('products').insert(importRows)
+        if (error) {
+          setImportErrors([error.code === '23505' ? 'A Product No. or SKU is already in use. Refresh the catalogue, correct the worksheet and select it again.' : error.message])
+          return
+        }
+        await loadProducts()
+      } else {
+        const rows = importRows.map(row => ({ ...row, id: crypto.randomUUID() }))
+        setProducts(current => [...rows, ...current])
+      }
+      setShowProductImport(false)
+      setImportRows([])
+      setNotice(`${importRows.length} products imported${supabaseConfigured ? '.' : ' for this demo session.'}`)
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
   function openProductForm(product?: Product) {
     setEditingProductId(product?.id ?? null)
     setProductFormError('')
@@ -1792,7 +1911,10 @@ export default function App() {
             {returns.length === 0 && <tr><td colSpan={7}>No returns recorded yet.</td></tr>}
           </tbody></table></div></article>
         </> : page === 'Products & Stock' ? <>
-          <div className="heading"><div><p className="eyebrow">CATALOGUE & INVENTORY</p><h1>Products & Stock</h1><p>Manage products, size/colour variants and stock quantities.</p></div>{canManageCatalogue && <button className="primary" onClick={() => openProductForm()}>+ Add Product</button>}</div>
+          <div className="heading"><div><p className="eyebrow">CATALOGUE & INVENTORY</p><h1>Products & Stock</h1><p>Manage products, size/colour variants and stock quantities.</p></div>{canManageCatalogue && <div className="catalogue-actions">
+            <button type="button" onClick={() => { setImportRows([]); setImportErrors([]); setShowProductImport(true) }}>Import Excel</button>
+            <button className="primary" onClick={() => openProductForm()}>+ Add Product</button>
+          </div>}</div>
           <article><div className="toolbar"><h3>{canManageCatalogue && showArchivedProducts ? 'Archived products' : 'Product catalogue'} ({catalogueProducts.length})</h3><input aria-label="Search products" placeholder="Search product no, name or SKU…" value={query} onChange={e => setQuery(e.target.value)} /><label className="inline-check"><input type="checkbox" checked={lowStockOnly} onChange={e=>setLowStockOnly(e.target.checked)} /> Low stock only</label>{canManageCatalogue && <button type="button" onClick={() => { setShowArchivedProducts(value => !value); setLowStockOnly(false) }}>{showArchivedProducts ? 'Active products' : 'Archived products'}</button>}<button onClick={exportInventoryCSV}>Export inventory CSV</button><button onClick={() => void loadProducts()}>Refresh</button></div>
             <div className="tablewrap"><table><thead><tr><th>PRODUCT NO.</th><th>PRODUCT</th><th>SKU</th><th>CATEGORY</th><th>SELLING PRICE</th><th>COST PRICE</th><th>VARIANTS</th><th>ACTION</th></tr></thead>
               <tbody>{filtered.filter(p => !lowStockOnly || variants.some(v => v.product_id === p.id && v.quantity <= v.reorder_level)).map(p => <tr key={p.id}><td><b>{p.product_no}</b></td><td>{p.name}</td><td>{p.sku}</td><td>{p.category}</td><td>{money(p.selling_price)}</td><td>{money(p.cost_price)}</td><td>{variants.filter(v => v.product_id === p.id).length}</td><td><div className="catalogue-actions">
@@ -1932,6 +2054,27 @@ export default function App() {
         </> : <article className="empty"><h2>{page}</h2><p>This module is planned for a later development phase.</p></article>}
       </section>
     </main>
+    {showProductImport && <div className="overlay"><form className="product-form" role="dialog" aria-modal="true" aria-labelledby="product-import-title" onSubmit={saveProductImport}>
+      <h2 id="product-import-title">Import products from Excel</h2>
+      <button type="button" disabled={importBusy} onClick={() => void downloadProductTemplate()}>Download sample Excel template</button>
+      <p className="muted">Replace the sample rows with your products. Product name and selling price are required. Leave Product No. and SKU blank for automatic codes. Add sizes and colours in Manage stock after import.</p>
+      <label>Excel file (.xlsx)
+        <input type="file" accept=".xlsx" disabled={importBusy} onChange={e => {
+          const file = e.currentTarget.files?.[0]
+          e.currentTarget.value = ''
+          if (file) void readProductImport(file)
+        }} />
+      </label>
+      {importErrors.length > 0 && <div role="alert"><p>Fix these issues and select the file again.</p><ul>{importErrors.slice(0, 10).map(error => <li key={error}>{error}</li>)}</ul>{importErrors.length > 10 && <p>{importErrors.length - 10} more issues.</p>}</div>}
+      {importRows.length > 0 && !importErrors.length && <div role="status">
+        <p>{importRows.length} products ready to import</p>
+        <ul>{importRows.slice(0, 5).map(row => <li key={row.sku}>{row.name} · {money(row.selling_price)}</li>)}</ul>
+      </div>}
+      <div className="actions">
+        <button type="button" disabled={importBusy} onClick={() => setShowProductImport(false)}>Cancel</button>
+        <button className="primary" disabled={busy || importBusy || !importRows.length || !!importErrors.length}>{importBusy ? 'Working…' : 'Import products'}</button>
+      </div>
+    </form></div>}
     {show && <div className="overlay"><form className="product-form" role="dialog" aria-modal="true" aria-labelledby="product-form-title" onSubmit={saveProduct}>
       <h2 id="product-form-title">{editingProductId ? 'Edit product details' : 'Add product'}</h2>
       <label>Product name<input autoFocus required value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} /></label>
