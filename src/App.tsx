@@ -102,7 +102,9 @@ export default function App() {
   const [authReady, setAuthReady] = useState(!supabaseConfigured)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [form, setForm] = useState({ sku: '', name: '', category: 'General', selling_price: '', cost_price: '' })
+  const [form, setForm] = useState({ product_no: '', sku: '', name: '', category: '', selling_price: '', cost_price: '' })
+  const [editingProductId, setEditingProductId] = useState<string | null>(null)
+  const [productFormError, setProductFormError] = useState('')
   const [activeProduct, setActiveProduct] = useState<Product | null>(null)
   const [variantForm, setVariantForm] = useState({ size: 'M', colour: '', barcode: '', quantity: '0', reorder_level: '5' })
   const [variantPriceDrafts, setVariantPriceDrafts] = useState<Record<string,string>>({})
@@ -1085,22 +1087,83 @@ export default function App() {
     else { setProducts(demo); setVariants(demoVariants); setPage('Apps'); setActiveProduct(null) }
   }
 
+  const canManageCatalogue = !supabaseConfigured || currentEmployeeRole === 'Admin' || currentEmployeeRole === 'Manager'
+
+  function openProductForm(product?: Product) {
+    setEditingProductId(product?.id ?? null)
+    setProductFormError('')
+    const suffix = crypto.randomUUID().replace(/-/g, '').slice(-16).toUpperCase()
+    setForm({
+      product_no: product?.product_no ?? `PRD-${suffix}`,
+      sku: product?.sku ?? `SKU-${suffix}`,
+      name: product?.name ?? '',
+      category: product?.category ?? '',
+      selling_price: '',
+      cost_price: '',
+    })
+    setShow(true)
+  }
+
   async function saveProduct(event: FormEvent) {
     event.preventDefault()
-    const row = { sku: form.sku.trim(), name: form.name.trim(), category: form.category.trim() || 'General', selling_price: Number(form.selling_price), cost_price: Number(form.cost_price || 0), active: true }
-    if (!row.sku || !row.name || !Number.isFinite(row.selling_price) || row.selling_price <= 0 || row.cost_price < 0) { setNotice('Enter a product name, SKU and valid prices.'); return }
-    setBusy(true)
-    if (supabase && session) {
-      const { error } = await supabase.from('products').insert(row)
-      if (error) setNotice(error.message)
-      else { await loadProducts(); setNotice('Product saved. Product No. generated automatically.'); setShow(false); setForm({ sku: '', name: '', category: 'General', selling_price: '', cost_price: '' }) }
-    } else {
-      const nextNumber = Math.max(0, ...products.map(p => Number(p.product_no?.replace('PRD-', '') || 0))) + 1
-      setProducts(current => [{ ...row, product_no: `PRD-${String(nextNumber).padStart(5, '0')}`, id: crypto.randomUUID() }, ...current])
-      setNotice('Demo mode: product is temporary and is not stored in Supabase.')
-      setShow(false); setForm({ sku: '', name: '', category: 'General', selling_price: '', cost_price: '' })
+    if (busy || !canManageCatalogue || (supabaseConfigured && !session)) return
+    const details = {
+      product_no: form.product_no.trim(),
+      sku: form.sku.trim(),
+      name: form.name.trim(),
+      category: form.category.trim() || 'General',
     }
-    setBusy(false)
+    if (!details.name || !details.product_no || !details.sku) {
+      setProductFormError('Enter a product name, Product No. and SKU.')
+      return
+    }
+
+    const sellingPrice = Number(form.selling_price)
+    const costPrice = Number(form.cost_price)
+    if (!editingProductId && (!Number.isFinite(sellingPrice) || sellingPrice <= 0 || !Number.isFinite(costPrice) || costPrice < 0)) {
+      setProductFormError('Enter a valid selling price and cost price.')
+      return
+    }
+
+    const newProduct = { ...details, selling_price: sellingPrice, cost_price: costPrice, active: true }
+    setProductFormError('')
+    setBusy(true)
+    try {
+      if (supabase && session) {
+        const { error } = editingProductId
+          ? await supabase.from('products').update(details).eq('id', editingProductId).select('id').single()
+          : await supabase.from('products').insert(newProduct)
+        if (error) {
+          setProductFormError(error.code === '23505' ? 'Product No. and SKU must each be unique.' : error.message)
+          return
+        }
+      } else if (products.some(product => product.id !== editingProductId
+        && (product.product_no === details.product_no || product.sku === details.sku))) {
+        setProductFormError('Product No. and SKU must each be unique.')
+        return
+      }
+
+      if (editingProductId) {
+        setProducts(rows => rows.map(product => product.id === editingProductId ? { ...product, ...details } : product))
+        const updatedVariantIds = new Set(posVariants.filter(variant => variant.product_id === editingProductId).map(variant => variant.id))
+        const identifiers = { product_no: details.product_no, sku: details.sku }
+        setPosVariants(rows => rows.map(variant => variant.product_id === editingProductId
+          ? { ...variant, ...identifiers, product_name: details.name }
+          : variant))
+        setCart(lines => lines.map(line => updatedVariantIds.has(line.variant_id)
+          ? { ...line, ...identifiers, name: details.name }
+          : line))
+      } else if (supabase && session) {
+        await loadProducts()
+      } else {
+        setProducts(rows => [{ ...newProduct, id: crypto.randomUUID() }, ...rows])
+      }
+
+      setShow(false)
+      setNotice(supabaseConfigured ? (editingProductId ? 'Product details updated.' : 'Product added.') : 'Product saved for this demo session.')
+    } finally {
+      setBusy(false)
+    }
   }
 
   async function saveProductBasePrice(event: FormEvent) {
@@ -1671,10 +1734,10 @@ export default function App() {
             {returns.length === 0 && <tr><td colSpan={7}>No returns recorded yet.</td></tr>}
           </tbody></table></div></article>
         </> : page === 'Products & Stock' ? <>
-          <div className="heading"><div><p className="eyebrow">CATALOGUE & INVENTORY</p><h1>Products & Stock</h1><p>Manage products, size/colour variants and stock quantities.</p></div><button className="primary" onClick={() => setShow(true)}>+ Add Product</button></div>
+          <div className="heading"><div><p className="eyebrow">CATALOGUE & INVENTORY</p><h1>Products & Stock</h1><p>Manage products, size/colour variants and stock quantities.</p></div>{canManageCatalogue && <button className="primary" onClick={() => openProductForm()}>+ Add Product</button>}</div>
           <article><div className="toolbar"><h3>Product catalogue ({products.length})</h3><input aria-label="Search products" placeholder="Search product no, name or SKU…" value={query} onChange={e => setQuery(e.target.value)} /><label className="inline-check"><input type="checkbox" checked={lowStockOnly} onChange={e=>setLowStockOnly(e.target.checked)} /> Low stock only</label><button onClick={exportInventoryCSV}>Export inventory CSV</button><button onClick={() => void loadProducts()}>Refresh</button></div>
             <div className="tablewrap"><table><thead><tr><th>PRODUCT NO.</th><th>PRODUCT</th><th>SKU</th><th>CATEGORY</th><th>SELLING PRICE</th><th>COST PRICE</th><th>VARIANTS</th><th>ACTION</th></tr></thead>
-              <tbody>{filtered.filter(p => !lowStockOnly || variants.some(v => v.product_id === p.id && v.quantity <= v.reorder_level)).map(p => <tr key={p.id}><td><b>{p.product_no}</b></td><td>{p.name}</td><td>{p.sku}</td><td>{p.category}</td><td>{money(p.selling_price)}</td><td>{money(p.cost_price)}</td><td>{variants.filter(v => v.product_id === p.id).length}</td><td><button className="small-action" onClick={() => { setActiveProduct(p); setProductPriceDraft(String(p.selling_price)) }}>Manage stock</button></td></tr>)}
+              <tbody>{filtered.filter(p => !lowStockOnly || variants.some(v => v.product_id === p.id && v.quantity <= v.reorder_level)).map(p => <tr key={p.id}><td><b>{p.product_no}</b></td><td>{p.name}</td><td>{p.sku}</td><td>{p.category}</td><td>{money(p.selling_price)}</td><td>{money(p.cost_price)}</td><td>{variants.filter(v => v.product_id === p.id).length}</td><td><div className="catalogue-actions">{canManageCatalogue && <button className="small-action" onClick={() => openProductForm(p)}>Edit details</button>}<button className="small-action" onClick={() => { setActiveProduct(p); setProductPriceDraft(String(p.selling_price)) }}>Manage stock</button></div></td></tr>)}
               {filtered.length === 0 && <tr><td colSpan={8}>No products found.</td></tr>}</tbody></table></div>
           </article>
         </> : page === 'Point of Sale' ? <>
@@ -1769,13 +1832,23 @@ export default function App() {
         </> : <article className="empty"><h2>{page}</h2><p>This module is planned for a later development phase.</p></article>}
       </section>
     </main>
-    {show && <div className="overlay"><form onSubmit={saveProduct}><h2>Add product</h2><p className="muted">A unique Product No. will be generated automatically.</p>
-      <label>Product name<input required value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} /></label>
-      <label>SKU / Product code<input required value={form.sku} onChange={e => setForm({ ...form, sku: e.target.value })} /></label>
-      <label>Category<input value={form.category} onChange={e => setForm({ ...form, category: e.target.value })} /></label>
-      <label>Selling price (LKR)<input required min="0.01" step="0.01" type="number" value={form.selling_price} onChange={e => setForm({ ...form, selling_price: e.target.value })} /></label>
-      <label>Cost price (LKR)<input min="0" step="0.01" type="number" value={form.cost_price} onChange={e => setForm({ ...form, cost_price: e.target.value })} /></label>
-      <div className="actions"><button type="button" onClick={() => setShow(false)}>Cancel</button><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save product'}</button></div>
+    {show && <div className="overlay"><form className="product-form" role="dialog" aria-modal="true" aria-labelledby="product-form-title" onSubmit={saveProduct}>
+      <h2 id="product-form-title">{editingProductId ? 'Edit product details' : 'Add product'}</h2>
+      <label>Product name<input autoFocus required value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} /></label>
+      {!editingProductId && <div className="product-form-row">
+        <label>Selling price (LKR)<input required min="0.01" step="0.01" type="number" value={form.selling_price} onChange={e => setForm({ ...form, selling_price: e.target.value })} /></label>
+        <label>Cost price (LKR)<input min="0" step="0.01" type="number" placeholder="0.00" value={form.cost_price} onChange={e => setForm({ ...form, cost_price: e.target.value })} /></label>
+      </div>}
+      <label>Category<input placeholder="General" value={form.category} onChange={e => setForm({ ...form, category: e.target.value })} /></label>
+      <div className="product-form-row">
+        <label>Product No.<input required value={form.product_no} onChange={e => setForm({ ...form, product_no: e.target.value })} /></label>
+        <label>SKU<input required value={form.sku} onChange={e => setForm({ ...form, sku: e.target.value })} /></label>
+      </div>
+      {productFormError && <p className="notice" role="alert">{productFormError}</p>}
+      <div className="actions">
+        <button type="button" disabled={busy} onClick={() => setShow(false)}>Cancel</button>
+        <button className="primary" disabled={busy}>{busy ? 'Saving…' : editingProductId ? 'Save changes' : 'Add product'}</button>
+      </div>
     </form></div>}
     {activeProduct && <div className="overlay"><div className="variant-panel">
       <div className="panel-heading"><div><p className="eyebrow">INVENTORY MANAGEMENT</p><h2>{activeProduct.name}</h2><p className="muted">{activeProduct.product_no} · SKU {activeProduct.sku}</p></div><div className="header-actions"><button onClick={() => printBarcodeLabels(activeProduct, variants.filter(v => v.product_id === activeProduct.id))} disabled={!variants.some(v => v.product_id === activeProduct.id)}>Print labels</button><button className="text-button" onClick={() => setActiveProduct(null)}>✕</button></div></div>
