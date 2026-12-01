@@ -8,7 +8,10 @@ import { Activity, Banknote, BarChart3, Bluetooth, BookOpen, CalendarCheck, Came
 import type { LucideIcon } from 'lucide-react'
 
 const productImportHeaders = ['Product Name', 'Selling Price', 'Cost Price', 'Category', 'Product No', 'SKU']
-type ProductImportRow = Omit<Product, 'id'>
+const variantImportHeaders = ['SKU', 'Size', 'Colour', 'Variant Cost Price']
+type VariantImportRow = { size: string; colour: string; cost_price: number | null }
+type ProductImportRow = Omit<Product, 'id'> & { variants: VariantImportRow[] }
+const validImportPrice = (value: string) => /^\d+(\.\d{1,2})?$/.test(value) && Number(value) < 10_000_000_000
 
 const demo: Product[] = [
   { id: '1', product_no: 'PRD-00001', sku: 'TSH-001', name: 'Classic Cotton T-Shirt', category: 'T-Shirts', selling_price: 2500, cost_price: 1450, active: true },
@@ -1159,11 +1162,17 @@ export default function App() {
       const workbook = new Workbook()
       const sheet = workbook.addWorksheet('Products')
       sheet.addRow(productImportHeaders).font = { bold: true }
-      sheet.addRow(['Classic Cotton T-Shirt', 2500, 1450, 'T-Shirts'])
+      sheet.addRow(['Classic Cotton T-Shirt', 2500, 1450, 'T-Shirts', '', 'SAMPLE-TSHIRT'])
       sheet.addRow(['Slim Fit Jeans', 6500, 3900, 'Jeans'])
       sheet.columns.forEach(column => { column.width = 24 })
       sheet.getColumn(5).numFmt = '@'
       sheet.getColumn(6).numFmt = '@'
+      const variantSheet = workbook.addWorksheet('Variants')
+      variantSheet.addRow(variantImportHeaders).font = { bold: true }
+      variantSheet.addRow(['SAMPLE-TSHIRT', 'M', 'Black', 1550])
+      variantSheet.addRow(['SAMPLE-TSHIRT', 'L', 'Black'])
+      variantSheet.columns.forEach(column => { column.width = 24 })
+      variantSheet.getColumn(1).numFmt = '@'
       const data = await workbook.xlsx.writeBuffer()
       const url = URL.createObjectURL(new Blob([new Uint8Array(data)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }))
       const link = document.createElement('a')
@@ -1213,8 +1222,7 @@ export default function App() {
         const [name, sellingPriceText, costPriceText, category, productNo, sku] = values
         const sellingPrice = Number(sellingPriceText)
         const costPrice = Number(costPriceText)
-        const validPrice = (value: string) => /^\d+(\.\d{1,2})?$/.test(value) && Number(value) < 10_000_000_000
-        if (!name || !validPrice(sellingPriceText) || sellingPrice <= 0 || (costPriceText && !validPrice(costPriceText))) {
+        if (!name || !validImportPrice(sellingPriceText) || sellingPrice <= 0 || (costPriceText && !validImportPrice(costPriceText))) {
           errors.push(`Row ${index}: Enter a product name and positive selling price. Cost can be blank or zero. Use up to two decimal places.`)
           return
         }
@@ -1227,8 +1235,37 @@ export default function App() {
         }
         productNumbers.add(product_no)
         skus.add(productSku)
-        rows.push({ name, product_no, sku: productSku, category: category || 'General', selling_price: sellingPrice, cost_price: costPrice, active: true })
+        rows.push({ name, product_no, sku: productSku, category: category || 'General', selling_price: sellingPrice, cost_price: costPrice, active: true, variants: [] })
       })
+
+      const variantSheet = workbook.getWorksheet('Variants')
+      if (variantSheet && !errors.length) {
+        if (variantImportHeaders.some((header, index) => variantSheet.getRow(1).getCell(index + 1).text.trim() !== header)) {
+          errors.push('Use the template headings on the Variants sheet.')
+        } else if (variantSheet.rowCount > 501) {
+          errors.push('The Variants sheet can contain up to 500 rows.')
+        } else {
+          const productsBySku = new Map(rows.map(row => [row.sku, row]))
+          variantSheet.eachRow((row, index) => {
+            if (index === 1) return
+            const values = variantImportHeaders.map((_, column) => row.getCell(column + 1).text.trim())
+            if (values.every(value => !value)) return
+            const [sku, size, colour, cost] = values
+            const product = productsBySku.get(sku)
+            if (!product || !size || !colour) {
+              errors.push(`Variants row ${index}: Enter a SKU from the Products sheet, size and colour.`)
+            } else if (cost && !validImportPrice(cost)) {
+              errors.push(`Variants row ${index}: Enter a non-negative cost with up to two decimals, or leave it blank.`)
+            } else if (cost && supabaseConfigured && currentEmployeeRole !== 'Admin') {
+              errors.push(`Variants row ${index}: Only Admin can import a variant-specific cost.`)
+            } else if (product.variants.some(variant => variant.size.toLowerCase() === size.toLowerCase() && variant.colour.toLowerCase() === colour.toLowerCase())) {
+              errors.push(`Variants row ${index}: This size and colour is repeated for the SKU.`)
+            } else {
+              product.variants.push({ size, colour, cost_price: cost ? Number(cost) : null })
+            }
+          })
+        }
+      }
 
       if (!rows.length && !errors.length) errors.push('The worksheet contains no products.')
       setImportErrors(errors)
@@ -1246,15 +1283,31 @@ export default function App() {
     setImportBusy(true)
     try {
       if (supabase && session) {
-        const { error } = await supabase.from('products').insert(importRows)
+        const { error } = importRows.some(row => row.variants.length)
+          ? await supabase.rpc('import_products_with_variants', { p_products: importRows })
+          : await supabase.from('products').insert(importRows.map(({ variants, ...product }) => product))
         if (error) {
           setImportErrors([error.code === '23505' ? 'A Product No. or SKU is already in use. Refresh the catalogue, correct the worksheet and select it again.' : error.message])
           return
         }
-        await loadProducts()
+        await Promise.all([loadProducts(), loadPOSVariants()])
       } else {
-        const rows = importRows.map(row => ({ ...row, id: crypto.randomUUID() }))
+        const newVariants: POSVariant[] = []
+        const rows = importRows.map(({ variants, ...product }) => {
+          const id = crypto.randomUUID()
+          for (const variant of variants) {
+            newVariants.push({
+              id: crypto.randomUUID(), product_id: id, size: variant.size, colour: variant.colour,
+              quantity: 0, reorder_level: 5, barcode: null, has_custom_cost: variant.cost_price !== null,
+              product_no: product.product_no, product_name: product.name, sku: product.sku,
+              selling_price: product.selling_price, cost_price: variant.cost_price ?? product.cost_price,
+            })
+          }
+          return { ...product, id }
+        })
         setProducts(current => [...rows, ...current])
+        setVariants(current => [...newVariants, ...current])
+        setPosVariants(current => [...newVariants, ...current])
       }
       setShowProductImport(false)
       setImportRows([])
@@ -2057,7 +2110,7 @@ export default function App() {
     {showProductImport && <div className="overlay"><form className="product-form" role="dialog" aria-modal="true" aria-labelledby="product-import-title" onSubmit={saveProductImport}>
       <h2 id="product-import-title">Import products from Excel</h2>
       <button type="button" disabled={importBusy} onClick={() => void downloadProductTemplate()}>Download sample Excel template</button>
-      <p className="muted">Replace the sample rows with your products. Product name and selling price are required. Leave Product No. and SKU blank for automatic codes. Add sizes and colours in Manage stock after import.</p>
+      <p className="muted">Replace the sample rows with your products. Product name and selling price are required. Leave Product No. and SKU blank for automatic codes. For variants, enter the same SKU on both sheets. Leave Variant Cost Price blank to use the product cost. Imported variants start with zero stock.</p>
       <label>Excel file (.xlsx)
         <input type="file" accept=".xlsx" disabled={importBusy} onChange={e => {
           const file = e.currentTarget.files?.[0]
@@ -2067,7 +2120,7 @@ export default function App() {
       </label>
       {importErrors.length > 0 && <div role="alert"><p>Fix these issues and select the file again.</p><ul>{importErrors.slice(0, 10).map(error => <li key={error}>{error}</li>)}</ul>{importErrors.length > 10 && <p>{importErrors.length - 10} more issues.</p>}</div>}
       {importRows.length > 0 && !importErrors.length && <div role="status">
-        <p>{importRows.length} products ready to import</p>
+        <p>{importRows.length} products and {importRows.reduce((count, row) => count + row.variants.length, 0)} variants ready to import</p>
         <ul>{importRows.slice(0, 5).map(row => <li key={row.sku}>{row.name} · {money(row.selling_price)}</li>)}</ul>
       </div>}
       <div className="actions">
