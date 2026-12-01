@@ -19,7 +19,8 @@
     "recharts": "^2.15.0",
     "html5-qrcode": "2.3.8",
     "qrcode.react": "4.2.0",
-    "jsbarcode": "^3.12.1"
+    "jsbarcode": "^3.12.1",
+    "exceljs": "4.4.0"
   },
   "devDependencies": {
     "@types/react": "^18.3.18",
