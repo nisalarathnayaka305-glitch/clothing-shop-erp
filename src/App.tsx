@@ -1513,27 +1513,97 @@ export default function App() {
   }
 
   async function printBarcodeLabels(product: Product, productVariants: ProductVariant[]) {
-    const escapeHtml = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char] || char))
-    const prepared=[]
-    for(let i=0;i<productVariants.length;i++){
-      const variant=productVariants[i]
-      let code=variant.barcode||''
-      if(!code){
-        code=(`20${product.product_no.replace(/\D/g,'').padStart(5,'0')}${String(i+1).padStart(5,'0')}`).slice(0,12)
-        if(supabase&&session){
-          const {error}=await supabase.from('product_variants').update({barcode:code}).eq('id',variant.id)
-          if(error){setNotice('Could not save generated barcode: '+error.message);return}
-        }
-        setVariants(current=>current.map(v=>v.id===variant.id?{...v,barcode:code}:v))
-        setPosVariants(current=>current.map(v=>v.id===variant.id?{...v,barcode:code}:v))
+    const win = window.open('', '_blank', 'width=900,height=650')
+    if (!win) { setNotice('Allow pop-ups to print barcode labels.'); return }
+
+    const escapeHtml = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char] || char))
+    const pages: string[][] = [[]]
+    let columnsUsed = 0
+    let rowHeight = 0
+    let heightUsed = 0
+    let row: string[] = []
+
+    function finishRow() {
+      if (!row.length) return
+      if (heightUsed + rowHeight > 284) {
+        pages.push([])
+        heightUsed = 0
       }
-      const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
-      try{JsBarcode(svg,code,{format:'CODE128',displayValue:false,width:2.4,height:68,margin:5,lineColor:'#111',background:'#fff'})}catch{setNotice('Barcode could not be generated for '+code);return}
-      prepared.push({variant,code,svg:svg.outerHTML})
+      pages[pages.length - 1].push(`<div class="row" style="height:${rowHeight}mm">${row.join('')}</div>`)
+      heightUsed += rowHeight
+      row = []
+      columnsUsed = 0
+      rowHeight = 0
     }
-    const labels=prepared.map(({variant,code,svg})=>`<div class="label"><strong>${escapeHtml(product.name)}</strong><span>${escapeHtml(product.product_no)} · SKU ${escapeHtml(product.sku)}</span><span>${escapeHtml(variant.size)} / ${escapeHtml(variant.colour)}</span>${svg}<small>${escapeHtml(code)}</small></div>`).join('')
-    const win=window.open('', '_blank', 'width=900,height=650'); if (!win) { setNotice('Allow pop-ups to print barcode labels.'); return }
-    win.document.write(`<!doctype html><html><head><title>Product Barcode Labels</title><style>*{box-sizing:border-box}body{font-family:Arial;padding:8mm}.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:5mm}.label{border:1px dashed #777;padding:4mm;min-height:48mm;display:flex;align-items:center;text-align:center;flex-direction:column;gap:2mm;break-inside:avoid} .label strong{font-size:13pt}.label span,.label small{font-size:9pt}.label svg{width:100%;max-width:100%;height:20mm;overflow:visible}@media print{@page{size:A4;margin:6mm}.label{border:1px solid #aaa}}</style></head><body><div class="grid">${labels}</div><script>window.onload=()=>window.print()</script></body></html>`);win.document.close()
+
+    try {
+      for (const variant of productVariants) {
+        let code = variant.barcode
+        if (!code) {
+          const [left, right] = crypto.getRandomValues(new Uint32Array(2))
+          code = `20${String(left % 100000).padStart(5, '0')}${String(right % 100000).padStart(5, '0')}`
+          if (supabase && session) {
+            const { data, error } = await supabase.from('product_variants')
+              .update({ barcode: code }).eq('id', variant.id).or('barcode.is.null,barcode.eq.')
+              .select('barcode').maybeSingle()
+            if (error) throw new Error(`Could not save generated barcode: ${error.message}`)
+            if (!data) {
+              const existing = await supabase.from('product_variants').select('barcode').eq('id', variant.id).single()
+              if (existing.error || !existing.data?.barcode) throw new Error('Could not load the barcode. Refresh stock and try again.')
+              code = existing.data.barcode as string
+            }
+          }
+          const savedCode = code
+          setVariants(current => current.map(item => item.id === variant.id ? { ...item, barcode: savedCode } : item))
+          setPosVariants(current => current.map(item => item.id === variant.id ? { ...item, barcode: savedCode } : item))
+        }
+
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+        // Generate one SVG unit per module and preserve that pitch on paper.
+        JsBarcode(svg, code, {
+          format: 'CODE128', displayValue: false, width: 1, height: 1,
+          margin: 0, marginLeft: 10, marginRight: 10, lineColor: '#000', background: '#fff',
+        })
+        const modules = Number.parseFloat(svg.getAttribute('width') || '')
+        const width = modules * 0.33
+        const height = Math.max(10, (modules - 20) * 0.33 * 0.15)
+        const span = Math.ceil((width + 3) / 49)
+        if (!Number.isFinite(width) || span > 4) throw new Error(`Barcode ${code} is too long for A4 at the selected print size.`)
+        svg.setAttribute('width', `${width}mm`)
+        svg.setAttribute('height', `${height}mm`)
+        svg.setAttribute('preserveAspectRatio', 'none')
+
+        if (columnsUsed + span > 4) finishRow()
+        row.push(`<div class="label" style="grid-column:span ${span}">
+          <strong>${escapeHtml(product.name)}</strong>
+          <span>${escapeHtml(variant.size)} / ${escapeHtml(variant.colour)}</span>
+          ${svg.outerHTML}<small>${escapeHtml(code)}</small>
+        </div>`)
+        columnsUsed += span
+        rowHeight = Math.max(rowHeight, Math.max(25, Math.ceil(height + 12)))
+      }
+      finishRow()
+
+      const labels = pages.map(rows => `<section class="sheet">${rows.join('')}</section>`).join('')
+      win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Product Barcode Labels</title><style>
+        @page { size: A4 portrait; margin: 6mm; }
+        * { box-sizing: border-box; }
+        body { font-family: Arial, sans-serif; margin: 0; color: #000; }
+        .sheet { width: 196mm; break-inside: avoid; }
+        .sheet + .sheet { break-before: page; }
+        .row { display: grid; grid-template-columns: repeat(4, 49mm); }
+        .label { border: .15mm dashed #bbb; padding: 1mm; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: .45mm; }
+        .label strong, .label span { display: block; width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+        .label strong { font-size: 8pt; line-height: 3.2mm; }
+        .label span, .label small { font-size: 7pt; line-height: 3mm; }
+        .label svg { display: block; flex: none; }
+        @media screen { body { margin: 6mm; } .sheet + .sheet { margin-top: 6mm; } }
+      </style></head><body>${labels}<script>window.onload = () => window.print()</script></body></html>`)
+      win.document.close()
+    } catch (error) {
+      win.close()
+      setNotice(error instanceof Error ? error.message : 'Could not prepare barcode labels.')
+    }
   }
 
   useEffect(()=>{
@@ -1972,9 +2042,9 @@ export default function App() {
             <div className="tablewrap"><table><thead><tr><th>PRODUCT NO.</th><th>PRODUCT</th><th>SKU</th><th>CATEGORY</th><th>SELLING PRICE</th><th>COST PRICE</th><th>VARIANTS</th><th>ACTION</th></tr></thead>
               <tbody>{filtered.filter(p => !lowStockOnly || variants.some(v => v.product_id === p.id && v.quantity <= v.reorder_level)).map(p => <tr key={p.id}><td><b>{p.product_no}</b></td><td>{p.name}</td><td>{p.sku}</td><td>{p.category}</td><td>{money(p.selling_price)}</td><td>{money(p.cost_price)}</td><td>{variants.filter(v => v.product_id === p.id).length}</td><td><div className="catalogue-actions">
                 {p.active ? <>
-                  {canManageCatalogue && <button className="small-action" onClick={() => openProductForm(p)}>Edit details</button>}
+                  {canManageCatalogue && <button className="small-action catalogue-compact-action" aria-label={`Edit ${p.name}`} onClick={() => openProductForm(p)}>Edit</button>}
                   <button className="small-action" onClick={() => { setActiveProduct(p); setProductPriceDraft(String(p.selling_price)) }}>Manage stock</button>
-                  {canManageCatalogue && <button className="small-action" disabled={busy} onClick={() => void setProductActive(p, false)}>Delete</button>}
+                  {canManageCatalogue && <button className="small-action catalogue-compact-action" aria-label={`Delete ${p.name}`} disabled={busy} onClick={() => void setProductActive(p, false)}>Delete</button>}
                 </> : <button className="small-action" disabled={busy} onClick={() => void setProductActive(p, true)}>Restore</button>}
               </div></td></tr>)}
               {filtered.length === 0 && <tr><td colSpan={8}>No products found.</td></tr>}</tbody></table></div>
