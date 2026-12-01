@@ -1103,6 +1103,48 @@ export default function App() {
 
   const canManageCatalogue = !supabaseConfigured || currentEmployeeRole === 'Admin' || currentEmployeeRole === 'Manager'
 
+  async function setProductActive(product: Product, active: boolean) {
+    if (busy || !canManageCatalogue || (supabaseConfigured && !session)) return
+    if (!active && !window.confirm(`Delete “${product.name}” from the active catalogue and POS? Its stock and sales history will be kept. You can restore it from Archived products.`)) return
+
+    setBusy(true)
+    try {
+      if (supabase && session) {
+        const { error } = await supabase.from('products').update({ active })
+          .eq('id', product.id).eq('active', !active).select('id').single()
+        if (error) {
+          setNotice(error.code === 'PGRST116' ? 'Product status could not be changed. Refresh the catalogue and try again.' : error.message)
+          return
+        }
+      }
+
+      setProducts(rows => rows.map(row => row.id === product.id ? { ...row, active } : row))
+      if (active) {
+        if (supabase && session) await loadPOSVariants()
+        else setPosVariants(rows => [
+          ...rows,
+          ...variants.filter(variant => variant.product_id === product.id).map(variant => ({
+            ...variant,
+            product_no: product.product_no,
+            product_name: product.name,
+            sku: product.sku,
+            selling_price: variant.selling_price ?? product.selling_price,
+            cost_price: variant.cost_price ?? product.cost_price,
+          })),
+        ])
+        setNotice('Product restored.')
+      } else {
+        const removedIds = new Set(posVariants.filter(variant => variant.product_id === product.id).map(variant => variant.id))
+        const wasInCart = cart.some(line => removedIds.has(line.variant_id))
+        setPosVariants(rows => rows.filter(variant => variant.product_id !== product.id))
+        setCart(lines => lines.filter(line => !removedIds.has(line.variant_id)))
+        setNotice(wasInCart ? 'Product archived and removed from the current bill.' : 'Product archived.')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
   function openProductForm(product?: Product) {
     setEditingProductId(product?.id ?? null)
     setProductFormError('')
@@ -1285,6 +1327,7 @@ export default function App() {
   }
 
   const [lowStockOnly, setLowStockOnly] = useState(false)
+  const [showArchivedProducts, setShowArchivedProducts] = useState(false)
 
   function exportInventoryCSV() {
     const rows = [['Product No','Product','SKU','Category','Size','Colour','Barcode','On Hand','Reorder Level','Selling Price','Cost Price']]
@@ -1378,7 +1421,8 @@ export default function App() {
     setBusy(false)
   }
 
-  const filtered = products.filter(p => `${p.product_no} ${p.name} ${p.sku} ${p.category || ''}`.toLowerCase().includes(query.toLowerCase()))
+  const catalogueProducts = products.filter(product => product.active !== (canManageCatalogue && showArchivedProducts))
+  const filtered = catalogueProducts.filter(p => `${p.product_no} ${p.name} ${p.sku} ${p.category || ''}`.toLowerCase().includes(query.toLowerCase()))
   const todayKey = localBusinessDate()
   const monthKey = todayKey.slice(0,7)
   const dateInRange = (value: string, start: string, end: string) => {
@@ -1749,9 +1793,15 @@ export default function App() {
           </tbody></table></div></article>
         </> : page === 'Products & Stock' ? <>
           <div className="heading"><div><p className="eyebrow">CATALOGUE & INVENTORY</p><h1>Products & Stock</h1><p>Manage products, size/colour variants and stock quantities.</p></div>{canManageCatalogue && <button className="primary" onClick={() => openProductForm()}>+ Add Product</button>}</div>
-          <article><div className="toolbar"><h3>Product catalogue ({products.length})</h3><input aria-label="Search products" placeholder="Search product no, name or SKU…" value={query} onChange={e => setQuery(e.target.value)} /><label className="inline-check"><input type="checkbox" checked={lowStockOnly} onChange={e=>setLowStockOnly(e.target.checked)} /> Low stock only</label><button onClick={exportInventoryCSV}>Export inventory CSV</button><button onClick={() => void loadProducts()}>Refresh</button></div>
+          <article><div className="toolbar"><h3>{canManageCatalogue && showArchivedProducts ? 'Archived products' : 'Product catalogue'} ({catalogueProducts.length})</h3><input aria-label="Search products" placeholder="Search product no, name or SKU…" value={query} onChange={e => setQuery(e.target.value)} /><label className="inline-check"><input type="checkbox" checked={lowStockOnly} onChange={e=>setLowStockOnly(e.target.checked)} /> Low stock only</label>{canManageCatalogue && <button type="button" onClick={() => { setShowArchivedProducts(value => !value); setLowStockOnly(false) }}>{showArchivedProducts ? 'Active products' : 'Archived products'}</button>}<button onClick={exportInventoryCSV}>Export inventory CSV</button><button onClick={() => void loadProducts()}>Refresh</button></div>
             <div className="tablewrap"><table><thead><tr><th>PRODUCT NO.</th><th>PRODUCT</th><th>SKU</th><th>CATEGORY</th><th>SELLING PRICE</th><th>COST PRICE</th><th>VARIANTS</th><th>ACTION</th></tr></thead>
-              <tbody>{filtered.filter(p => !lowStockOnly || variants.some(v => v.product_id === p.id && v.quantity <= v.reorder_level)).map(p => <tr key={p.id}><td><b>{p.product_no}</b></td><td>{p.name}</td><td>{p.sku}</td><td>{p.category}</td><td>{money(p.selling_price)}</td><td>{money(p.cost_price)}</td><td>{variants.filter(v => v.product_id === p.id).length}</td><td><div className="catalogue-actions">{canManageCatalogue && <button className="small-action" onClick={() => openProductForm(p)}>Edit details</button>}<button className="small-action" onClick={() => { setActiveProduct(p); setProductPriceDraft(String(p.selling_price)) }}>Manage stock</button></div></td></tr>)}
+              <tbody>{filtered.filter(p => !lowStockOnly || variants.some(v => v.product_id === p.id && v.quantity <= v.reorder_level)).map(p => <tr key={p.id}><td><b>{p.product_no}</b></td><td>{p.name}</td><td>{p.sku}</td><td>{p.category}</td><td>{money(p.selling_price)}</td><td>{money(p.cost_price)}</td><td>{variants.filter(v => v.product_id === p.id).length}</td><td><div className="catalogue-actions">
+                {p.active ? <>
+                  {canManageCatalogue && <button className="small-action" onClick={() => openProductForm(p)}>Edit details</button>}
+                  <button className="small-action" onClick={() => { setActiveProduct(p); setProductPriceDraft(String(p.selling_price)) }}>Manage stock</button>
+                  {canManageCatalogue && <button className="small-action" disabled={busy} onClick={() => void setProductActive(p, false)}>Delete</button>}
+                </> : <button className="small-action" disabled={busy} onClick={() => void setProductActive(p, true)}>Restore</button>}
+              </div></td></tr>)}
               {filtered.length === 0 && <tr><td colSpan={8}>No products found.</td></tr>}</tbody></table></div>
           </article>
         </> : page === 'Point of Sale' ? <>
