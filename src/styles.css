@@ -573,3 +573,10 @@ html[data-theme="dark"] .attendance-qr-print p{color:#a9bbd0}
   margin-left: auto;
   min-height: 36px;
 }
+
+.catalogue-actions .catalogue-compact-action {
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.2;
+}
